@@ -1,0 +1,95 @@
+# Local / single-host deployment: MongoDB (single-node replica set for transactions), Redis
+# (BullMQ), API (admin API + Telegram webhook), worker, and web (admin UI; proxies /api to the API).
+# Media is stored in Cloudinary (external service; set CLOUDINARY_* in .env).
+#   cp .env.example .env   # fill in secrets
+#   docker compose up -d --build
+#   docker compose exec api node dist/api/create-admin.js --email you@example.com --name "You"
+
+x-server-env: &server-env
+  MONGODB_URI: mongodb://mongo:27017/nessrin?replicaSet=rs0
+  REDIS_URL: redis://redis:6379
+
+services:
+  mongo:
+    image: mongo:7
+    command: ['--replSet', 'rs0', '--bind_ip_all']
+    volumes: [mongo-data:/data/db]
+    healthcheck:
+      # Initiates the replica set on first start, then reports healthy once PRIMARY.
+      test: ["CMD", "mongosh", "--quiet", "--eval", "try { rs.status().ok } catch (e) { rs.initiate({ _id: 'rs0', members: [{ _id: 0, host: 'mongo:27017' }] }).ok }"]
+      interval: 5s
+      timeout: 10s
+      retries: 30
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    command: ['redis-server', '--appendonly', 'yes', '--maxmemory-policy', 'noeviction']
+    volumes: [redis-data:/data]
+    healthcheck:
+      test: ['CMD', 'redis-cli', 'ping']
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  api:
+    build: { context: ., dockerfile: server/Dockerfile }
+    image: nessrin-server:latest
+    command: ['node', 'dist/api/index.js']
+    env_file: .env
+    environment:
+      <<: *server-env
+      TRUST_PROXY: 'true' # requests arrive through the web (nginx) container
+    expose: ['4000']
+    depends_on:
+      mongo: { condition: service_healthy }
+      redis: { condition: service_healthy }
+    healthcheck:
+      test: ['CMD', 'node', '-e', "fetch('http://localhost:4000/api/v1/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  worker:
+    image: nessrin-server:latest
+    command: ['node', 'dist/worker/index.js']
+    env_file: .env
+    environment: *server-env
+    depends_on:
+      api: { condition: service_started }
+    healthcheck:
+      test: ['CMD', 'node', '-e', "fetch('http://localhost:4001').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    stop_grace_period: 5m # let in-flight generations finish
+    restart: unless-stopped
+
+  # Public entry point, on the same port as before: admin UI, /api and the Telegram webhook.
+  web:
+    build: { context: ., dockerfile: client/Dockerfile }
+    image: nessrin-web:latest
+    ports: ['${API_PORT:-4000}:80']
+    depends_on:
+      api: { condition: service_started }
+    restart: unless-stopped
+
+  # Development only: receive Telegram updates by long polling instead of a public webhook.
+  #   docker compose --profile polling up -d telegram-polling
+  telegram-polling:
+    image: nessrin-server:latest
+    profiles: ['polling']
+    command: ['node', 'dist/telegram/index.js']
+    env_file: .env
+    environment:
+      <<: *server-env
+      NODE_ENV: development
+    depends_on:
+      api: { condition: service_started }
+    restart: unless-stopped
+
+volumes:
+  mongo-data:
+  redis-data:

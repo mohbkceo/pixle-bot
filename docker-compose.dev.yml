@@ -1,0 +1,10 @@
+# Local development: run only the infrastructure, exposed on localhost.
+#   docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d mongo redis
+services:
+  mongo:
+    ports: ['127.0.0.1:27017:27017']
+    healthcheck:
+      # Advertise localhost so tools on the host can connect with directConnection=true.
+      test: ["CMD", "mongosh", "--quiet", "--eval", "try { rs.status().ok } catch (e) { rs.initiate({ _id: 'rs0', members: [{ _id: 0, host: 'localhost:27017' }] }).ok }"]
+  redis:
+    ports: ['127.0.0.1:6379:6379']
