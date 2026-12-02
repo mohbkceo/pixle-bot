@@ -4,7 +4,9 @@ import { createApp } from './app';
 async function main() {
   const rt = await createRuntime('api');
   const app = createApp(rt);
-  const server = app.listen(rt.config.PORT, () => rt.log.info({ port: rt.config.PORT }, 'api listening'));
+  const server = app.listen({ port: rt.config.PORT, host: '::', ipv6Only: false }, () => {
+    rt.log.info({ port: rt.config.PORT }, 'api listening');
+  });
 
   const shutdown = async (signal: string) => {
     rt.log.info({ signal }, 'shutting down');

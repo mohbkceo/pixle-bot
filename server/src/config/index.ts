@@ -10,12 +10,14 @@ const bool = (def: boolean) =>
     .optional()
     .transform((v) => (v === undefined ? def : ['true', '1', 'yes'].includes(v)));
 
+const port = z.coerce.number().int().min(1).max(65535);
+
 const schema = z
   .object({
     NODE_ENV: z.enum(['development', 'production', 'test']).default('development'),
     LOG_LEVEL: z.enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace']).default('info'),
-    PORT: z.coerce.number().int().default(4000),
-    WORKER_HEALTH_PORT: z.coerce.number().int().default(4001),
+    PORT: port.default(4000),
+    WORKER_HEALTH_PORT: port.default(4001),
     PUBLIC_BASE_URL: z.string().url().optional(),
     MONGODB_URI: z.string().min(1).default('mongodb://localhost:27017/nessrin?replicaSet=rs0&directConnection=true'),
     REDIS_URL: z.string().min(1).default('redis://localhost:6379'),

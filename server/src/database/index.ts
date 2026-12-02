@@ -23,6 +23,17 @@ export async function mongoPing(): Promise<boolean> {
   }
 }
 
+/** Production requires a writable transaction-capable deployment for atomic publication. */
+export async function mongoReady(): Promise<boolean> {
+  if (mongoose.connection.readyState !== 1 || !mongoose.connection.db) return false;
+  try {
+    const topology = await mongoose.connection.db.admin().command({ hello: 1 }, { timeoutMS: 3000, readPreference: 'primary' });
+    return topology.msg === 'isdbgrid' || (typeof topology.setName === 'string' && topology.isWritablePrimary === true);
+  } catch {
+    return false;
+  }
+}
+
 export async function disconnectMongo(): Promise<void> {
   await mongoose.disconnect();
 }

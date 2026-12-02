@@ -7,7 +7,7 @@ import { z } from 'zod';
 import { AppError, usageQuerySchema } from '../shared';
 import type { TgUpdate } from '../core';
 import { mongoPing } from '../database';
-import type { Runtime } from '../infra';
+import { checkReadiness, type Runtime } from '../infra';
 import { authenticate, authRouter, csrfGuard, readOnlyUnlessAdmin } from './auth';
 import { errorMiddleware, h, ok, parse } from './http';
 import { aiRouter } from './routes/ai';
@@ -42,7 +42,7 @@ export function createApp(rt: Runtime): express.Express {
       },
     }),
   );
-  app.use(pinoHttp({ logger: rt.log, autoLogging: { ignore: (req) => req.url === '/api/v1/health' }, customProps: () => ({}), serializers: { req: (req) => ({ method: req.method, url: req.url }), res: (res) => ({ statusCode: res.statusCode }) } }));
+  app.use(pinoHttp({ logger: rt.log, autoLogging: { ignore: (req) => req.url === '/api/v1/health' || req.url === '/api/v1/ready' }, customProps: () => ({}), serializers: { req: (req) => ({ method: req.method, url: req.url }), res: (res) => ({ statusCode: res.statusCode }) } }));
   app.use(express.json({ limit: '1mb' }));
   app.use(cookieParser());
 
@@ -57,6 +57,11 @@ export function createApp(rt: Runtime): express.Express {
       res.status(healthy ? 200 : 503).json({ ok: healthy, data: { mongo, redis, storage, telegramConfigured: !!rt.telegram, time: new Date().toISOString() } });
     }),
   );
+
+  api.get('/ready', h(async (_req, res) => {
+    const status = await checkReadiness(rt.redis);
+    res.status(status.ok ? 200 : 503).set('Cache-Control', 'no-store').json(status);
+  }));
 
   api.post(
     '/telegram/webhook',

@@ -14,7 +14,14 @@ COPY client ./client
 RUN npm run build --workspace=client
 
 FROM nginx:1.27-alpine
-COPY client/nginx/default.conf /etc/nginx/conf.d/default.conf
+ENV PORT=80 \
+    API_UPSTREAM=http://api:4000 \
+    TRUST_RAILWAY_PROXY=false \
+    NGINX_ENTRYPOINT_LOCAL_RESOLVERS=1 \
+    NGINX_ENVSUBST_FILTER="^(PORT|API_UPSTREAM|TRUST_RAILWAY_PROXY|NGINX_LOCAL_RESOLVERS)$"
+COPY --chmod=755 client/nginx/19-validate-proxy-env.sh /docker-entrypoint.d/19-validate-proxy-env.sh
+COPY client/nginx/default.conf.template /etc/nginx/templates/default.conf.template
+RUN rm /etc/nginx/conf.d/default.conf
 COPY client/nginx/security-headers.conf /etc/nginx/snippets/security-headers.conf
 COPY --from=build /app/client/dist /usr/share/nginx/html
 EXPOSE 80

@@ -71,7 +71,7 @@ Every job stores an **immutable snapshot**: concept name, version id/number, the
 
 | Group | Routes |
 |---|---|
-| Public | `GET /health` · `POST /telegram/webhook` (secret-token header, timing-safe compare) |
+| Public | `GET /health` · `GET /ready` · `POST /telegram/webhook` (secret-token header, timing-safe compare) |
 | Auth | `POST /auth/login` (rate-limited) · `POST /auth/logout` · `GET /auth/me` |
 | Usage | `GET /usage?range=today\|7d\|30d\|custom&from&to&model&conceptId&telegramUserId` · `GET /usage/filters` |
 | AI Control | `GET/POST /ai/providers` · `PATCH/DELETE /ai/providers/:id` · `POST /ai/providers/:id/test` · `GET /ai/models` · `GET /ai/models/capabilities` · `PUT /ai/models/roles` · `PUT /ai/models/pricing` · `DELETE /ai/models/pricing/:model` · `GET/PUT /ai/engine` |
@@ -138,6 +138,10 @@ See `.env.example` (documented inline, grouped by area). The server validates th
 
 Lint either workspace with `npm run lint --workspace=server` (or `client`).
 
+### Railway production
+
+Use the [Railway deployment guide](railway/README.md) to configure the public Nginx client, private API and BullMQ worker. All three services build from the repository root.
+
 ### Docker (recommended)
 
 ```bash
@@ -174,14 +178,14 @@ npm run build                        # client/dist: deploy to any static host / 
 NODE_ENV=production npm start        # API + worker
 ```
 
-Or deploy the processes independently (and scale workers horizontally; concurrency comes from AI Control), from `server/`: `node dist/api/index.js`, `node dist/worker/index.js`. Serve `client/dist` from the same origin as the API (route `/api/*` to the API, everything else to `index.html`; `client/nginx/default.conf` is a working example), behind HTTPS with `TRUST_PROXY=true`.
+Or deploy the processes independently (and scale workers horizontally; concurrency comes from AI Control), from `server/`: `node dist/api/index.js`, `node dist/worker/index.js`. Serve `client/dist` from the same origin as the API (route `/api/*` to the API, everything else to `index.html`; the container renders `client/nginx/default.conf.template` at startup), behind HTTPS with `TRUST_PROXY=true`.
 
 ### Backups & operations
 
 - Back up MongoDB (`mongodump`, or volume snapshots); media lives in Cloudinary (enable its backup feature if you need point-in-time copies). Redis holds only queue coordination (AOF enabled) and can be rebuilt — the recovery loop re-enqueues work from MongoDB.
 - Cloudinary plan limits apply (for example, 10 MB per image or raw file on the free plan). An upload Cloudinary rejects fails the job with a clear, retryable storage error; the result is never reported as stored.
 - Changing `CREDENTIALS_ENCRYPTION_KEY` makes stored provider keys unreadable; re-enter them.
-- Health: `GET /api/v1/health` (Mongo, Redis, storage) and the worker on `WORKER_HEALTH_PORT`.
+- Health checks use Nginx `/healthz`, API `/api/v1/ready` (writable MongoDB replica set and Redis), and worker `/healthz` on `WORKER_HEALTH_PORT`. API `/api/v1/health` also reports Cloudinary status.
 
 ### Troubleshooting
 
@@ -226,5 +230,6 @@ npm run test:all         # both
 - Text extraction covers plain-text documents; PDFs are read natively by the analysis model; other formats (DOCX, etc.) are rejected with a clear message.
 - Upscaling is resampling, not AI super-resolution. No print-ready guarantee is made for physical sizes.
 - Daily quotas reset at 00:00 UTC. Admin UI is light-mode only.
-#   p i x l e - b o t  
+#   p i x l e - b o t 
+ 
  

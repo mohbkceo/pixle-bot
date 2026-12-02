@@ -1,0 +1,64 @@
+# Railway terminates TLS before the request reaches this container. Trust its
+# headers only when this service is configured to receive public traffic from its edge.
+map "${TRUST_RAILWAY_PROXY}:$http_x_forwarded_proto" $forwarded_proto {
+  "true:https" https;
+  default $scheme;
+}
+
+map "${TRUST_RAILWAY_PROXY}:$http_x_real_ip" $forwarded_client {
+  ~^true:(?<edge_client>[0-9a-fA-F:.]+)$ $edge_client;
+  default $remote_addr;
+}
+
+map $http_host $forwarded_host {
+  "" $host;
+  default $http_host;
+}
+
+server {
+  listen ${PORT} default_server;
+  listen [::]:${PORT} default_server;
+  server_name _;
+  server_tokens off;
+  absolute_redirect off;
+  root /usr/share/nginx/html;
+  client_max_body_size 50m;
+
+  # Resolve the private service at request time so the web container can start
+  # independently and pick up new API addresses after a rollout.
+  resolver ${NGINX_LOCAL_RESOLVERS} valid=10s;
+  resolver_timeout 5s;
+  set $api_upstream "${API_UPSTREAM}";
+
+  location = /healthz {
+    access_log off;
+    add_header Cache-Control "no-store" always;
+    return 200 "ok\n";
+  }
+
+  location ~ ^/api(?:/|$) {
+    proxy_pass $api_upstream$request_uri;
+    proxy_http_version 1.1;
+    proxy_set_header Host $forwarded_host;
+    proxy_set_header X-Forwarded-Host $forwarded_host;
+    proxy_set_header X-Forwarded-Proto $forwarded_proto;
+    proxy_set_header X-Forwarded-For $forwarded_client;
+    proxy_set_header X-Real-IP $forwarded_client;
+    proxy_set_header Forwarded "";
+    proxy_set_header X-Forwarded-Port "";
+    proxy_redirect off;
+    proxy_read_timeout 300s;
+  }
+
+  location /assets/ {
+    include /etc/nginx/snippets/security-headers.conf;
+    add_header Cache-Control "public, max-age=3600" always;
+    try_files $uri =404;
+  }
+
+  location / {
+    include /etc/nginx/snippets/security-headers.conf;
+    add_header Cache-Control "no-cache" always;
+    try_files $uri /index.html;
+  }
+}

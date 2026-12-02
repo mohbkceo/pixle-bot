@@ -1,0 +1,8 @@
+[build]
+builder = "DOCKERFILE"
+dockerfilePath = "server/Dockerfile"
+
+[deploy]
+startCommand = "node dist/worker/index.js"
+healthcheckPath = "/healthz"
+healthcheckTimeout = 300

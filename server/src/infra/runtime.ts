@@ -1,4 +1,4 @@
-import { Redis } from 'ioredis';
+import { Redis, type RedisOptions } from 'ioredis';
 import type pino from 'pino';
 import { loadConfig, type AppConfig } from '../config';
 import { AiRuntime, ConceptService, Orchestrator, TelegramBot, systemClock, type TelegramApi } from '../core';
@@ -15,7 +15,7 @@ export interface Runtime {
   log: pino.Logger;
   redis: Redis;
   /** BullMQ needs its own connection settings (maxRetriesPerRequest: null). */
-  bullConnection: { url: string; maxRetriesPerRequest: null };
+  bullConnection: RedisOptions & { url: string };
   queue: BullJobQueue;
   storage: CloudinaryStorage;
   store: MongoStore;
@@ -42,11 +42,14 @@ export async function createRuntime(name: string): Promise<Runtime> {
   await connectMongo(config.MONGODB_URI);
   log.info('mongodb connected');
 
-  const redisOpts = { maxRetriesPerRequest: null } as const;
-  const redis = new Redis(config.REDIS_URL, { ...redisOpts, lazyConnect: false });
+  // The same URL works in dual-stack and legacy IPv6-only Railway environments.
+  const redis = new Redis(config.REDIS_URL, { family: 0, commandTimeout: 3000, enableOfflineQueue: false });
   redis.on('error', (e) => log.error({ err: e.message }, 'redis error'));
-  const bullConnection = { url: config.REDIS_URL, ...redisOpts };
+  const bullConnection = { url: config.REDIS_URL, family: 0, maxRetriesPerRequest: null };
   const queue = new BullJobQueue(bullConnection);
+  for (const instance of [queue.analysis, queue.generation, queue.delivery, queue.maintenance]) {
+    instance.on('error', (e: Error) => log.error({ queue: instance.name, err: e.message }, 'queue connection error'));
+  }
 
   const storage = new CloudinaryStorage({
     cloudName: config.CLOUDINARY_CLOUD_NAME,

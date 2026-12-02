@@ -1,4 +1,5 @@
-# One image for api / worker / telegram-polling; the compose command selects the process.
+# Reuse this image for the API, BullMQ worker and optional local Telegram polling.
+# Worker command: node dist/worker/index.js
 #   docker build -f server/Dockerfile -t nessrin-server .      (build context: repository root)
 
 FROM node:22-bookworm-slim AS build
@@ -23,5 +24,5 @@ COPY --from=deps /app /app
 COPY --from=build /app/server/dist /app/server/dist
 WORKDIR /app/server
 USER node
-EXPOSE 4000
+EXPOSE 4000 4001
 CMD ["node", "dist/api/index.js"]

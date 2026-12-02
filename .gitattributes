@@ -1,0 +1,2 @@
+# Nginx runs this startup script inside the Linux image.
+client/nginx/*.sh text eol=lf

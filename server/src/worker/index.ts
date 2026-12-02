@@ -1,8 +1,7 @@
 import http from 'node:http';
 import { DelayedError, Worker, type Job } from 'bullmq';
 import { RetryLaterError } from '../core';
-import { mongoPing } from '../database';
-import { createRuntime, QUEUE_NAMES, type AnalysisJobData, type DeliveryJobData, type GenerationJobData } from '../infra';
+import { checkReadiness, createRuntime, QUEUE_NAMES, type AnalysisJobData, type DeliveryJobData, type GenerationJobData } from '../infra';
 
 /**
  * Worker process: analysis, generation, delivery and maintenance queues.
@@ -63,15 +62,17 @@ async function main() {
     },
     { connection, concurrency: 1 },
   );
-  await rt.queue.maintenance.upsertJobScheduler('recover', { every: 60_000 }, { name: 'recover', data: {} });
-
-  for (const w of [analysis, generation, delivery, maintenance]) {
+  const workers = [analysis, generation, delivery, maintenance] as const;
+  for (const w of workers) {
     w.on('failed', (job, err) => {
       if (err instanceof DelayedError) return;
       log.warn({ queue: w.name, jobId: job?.id, attemptsMade: job?.attemptsMade, err: err.message }, 'queue job attempt failed');
     });
     w.on('error', (err) => log.error({ queue: w.name, err: err.message }, 'worker error'));
   }
+
+  await Promise.all(workers.map((worker) => worker.waitUntilReady()));
+  await rt.queue.maintenance.upsertJobScheduler('recover', { every: 60_000 }, { name: 'recover', data: {} });
 
   // Apply "Maximum concurrent generation jobs" changes from AI Control without restart.
   const syncConcurrency = setInterval(async () => {
@@ -88,19 +89,26 @@ async function main() {
   }, 15_000);
 
   // Health endpoint for container orchestration.
-  const health = http.createServer(async (_req, res) => {
-    const [mongo, redis] = await Promise.all([mongoPing(), rt.redis.ping().then(() => true).catch(() => false)]);
-    res.writeHead(mongo && redis ? 200 : 503, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ ok: mongo && redis, mongo, redis, running: generation.isRunning() }));
+  const health = http.createServer(async (req, res) => {
+    if ((req.method !== 'GET' && req.method !== 'HEAD') || (req.url !== '/healthz' && req.url !== '/')) {
+      res.writeHead(404).end();
+      return;
+    }
+    const status = await checkReadiness(rt.redis);
+    const running = workers.every((worker) => worker.isRunning());
+    const ok = status.ok && running;
+    res.writeHead(ok ? 200 : 503, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+    res.end(JSON.stringify({ ...status, ok, running }));
   });
-  health.listen(rt.config.WORKER_HEALTH_PORT);
-  log.info({ concurrency: generation.concurrency }, 'worker started');
+  health.listen({ port: rt.config.WORKER_HEALTH_PORT, host: '::', ipv6Only: false }, () => {
+    log.info({ port: rt.config.WORKER_HEALTH_PORT, concurrency: generation.concurrency }, 'worker started');
+  });
 
   const shutdown = async (signal: string) => {
     log.info({ signal }, 'worker shutting down (waiting for active jobs)');
     clearInterval(syncConcurrency);
     health.close();
-    await Promise.all([analysis.close(), generation.close(), delivery.close(), maintenance.close()]);
+    await Promise.all(workers.map((worker) => worker.close()));
     await rt.close();
     process.exit(0);
   };

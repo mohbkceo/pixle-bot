@@ -1,0 +1,8 @@
+[build]
+builder = "DOCKERFILE"
+dockerfilePath = "server/Dockerfile"
+
+[deploy]
+startCommand = "node dist/api/index.js"
+healthcheckPath = "/api/v1/ready"
+healthcheckTimeout = 300

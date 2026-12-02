@@ -5,6 +5,6 @@ services:
     ports: ['127.0.0.1:27017:27017']
     healthcheck:
       # Advertise localhost so tools on the host can connect with directConnection=true.
-      test: ["CMD", "mongosh", "--quiet", "--eval", "try { rs.status().ok } catch (e) { rs.initiate({ _id: 'rs0', members: [{ _id: 0, host: 'localhost:27017' }] }).ok }"]
+      test: ["CMD", "mongosh", "--quiet", "--eval", "if (!db.hello().setName) { try { rs.initiate({ _id: 'rs0', members: [{ _id: 0, host: 'localhost:27017' }] }) } catch (e) { if (e.codeName !== 'AlreadyInitialized') throw e } }; quit(db.hello().isWritablePrimary && db.hello().setName ? 0 : 1)"]
   redis:
     ports: ['127.0.0.1:6379:6379']
