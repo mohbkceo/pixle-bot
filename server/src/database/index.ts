@@ -6,10 +6,10 @@ export * from './mongo-store';
 export * from './crypto';
 
 /** Connects and builds indexes (uniqueness constraints are part of the correctness model). */
-export async function connectMongo(uri: string): Promise<typeof mongoose> {
+export async function connectMongo(uri: string, options: { buildIndexes: boolean } = { buildIndexes: true }): Promise<typeof mongoose> {
   mongoose.set('strictQuery', true);
-  const conn = await mongoose.connect(uri, { serverSelectionTimeoutMS: 10000, maxPoolSize: 20 });
-  await Promise.all(ALL_MODELS.map((m) => (m as unknown as mongoose.Model<unknown>).createIndexes()));
+  const conn = await mongoose.connect(uri, { serverSelectionTimeoutMS: 10000, maxPoolSize: 20, autoIndex: options.buildIndexes, autoCreate: options.buildIndexes });
+  if (options.buildIndexes) await Promise.all(ALL_MODELS.map((m) => (m as unknown as mongoose.Model<unknown>).createIndexes()));
   return conn;
 }
 

@@ -65,7 +65,7 @@ package.json  package-lock.json  .env.example  docker-compose.yml  docker-compos
 
 Key constraints: partial unique `Session{telegramUserId}` where `status=COLLECTING`; unique `SessionInput{sessionId,seq}`; unique `ConceptVersion{conceptId,number}` and partial unique `{conceptId}` where `status=published`; unique `GenerationBatch.dedupeKey`; partial unique `GenerationJob{batchId,conceptId}` for non-test jobs; unique `GeneratedImage.jobId`; unique `UsageEvent.idempotencyKey`; unique `TelegramUpdate.updateId`. Binaries live in object storage; documents keep keys and verified metadata.
 
-Every job stores an **immutable snapshot**: concept name, version id/number, the exact prompt, the three quality settings, the provider/model, reference keys, and (once started) the final composed prompt.
+Concepts have a unique indexed slug, optional commercial metadata, PIXEL preset provenance, and private preview and reference records. Each new batch stores the selected concept versions, full prompts, routing decision and settings, output mode, image sizing, provider and model, quality, price estimate, and exact references before jobs dispatch. Revision batches link to the original image.
 
 ## 4. API (`/api/v1`, JSON envelope `{ ok, data, meta? }` / `{ ok:false, error:{ code, message, details? } }`)
 
@@ -74,48 +74,93 @@ Every job stores an **immutable snapshot**: concept name, version id/number, the
 | Public | `GET /health` · `GET /ready` · `POST /telegram/webhook` (secret-token header, timing-safe compare) |
 | Auth | `POST /auth/login` (rate-limited) · `POST /auth/logout` · `GET /auth/me` |
 | Usage | `GET /usage?range=today\|7d\|30d\|custom&from&to&model&conceptId&telegramUserId` · `GET /usage/filters` |
-| AI Control | `GET/POST /ai/providers` · `PATCH/DELETE /ai/providers/:id` · `POST /ai/providers/:id/test` · `GET /ai/models` · `GET /ai/models/capabilities` · `PUT /ai/models/roles` · `PUT /ai/models/pricing` · `DELETE /ai/models/pricing/:model` · `GET/PUT /ai/engine` |
-| Concepts | `GET/POST /concepts` · `GET/PATCH/DELETE /concepts/:id` · `POST /concepts/:id/{enable,disable,duplicate,archive,restore,unpublish}` · `GET/POST /concepts/:id/versions` · `PATCH /concepts/:id/versions/:vid` · `POST /concepts/:id/versions/:vid/{publish,duplicate,restore,archive}` · `POST /concepts/:id/test` (multipart) · `GET /concepts/:id/tests` |
+| Legacy AI and advanced settings | `GET/POST /ai/providers` · `PATCH/DELETE /ai/providers/:id` · `POST /ai/providers/:id/test` · `GET /ai/models` · `GET /ai/models/capabilities` · `PUT /ai/models/roles` · `PUT /ai/models/pricing` · `DELETE /ai/models/pricing/:model` · `GET/PUT /ai/engine` · `GET/PUT /ai/routing` |
+| Concepts | `GET/POST /concepts` · `GET/PATCH/DELETE /concepts/:id` · `POST /concepts/:id/{enable,disable,duplicate,archive,restore,unpublish}` · `GET/POST /concepts/:id/versions` · `PATCH /concepts/:id/versions/:vid` · `POST /concepts/:id/versions/:vid/{publish,duplicate,restore,archive}` · `POST /concepts/:id/test` (multipart) · `GET /concepts/:id/tests` · `POST /concepts/:id/route-test` · `POST /concepts/:id/media/{preview,gallery}` · `GET /concepts/:id/media/:mediaId` · `PATCH/DELETE /concepts/:id/gallery/:mediaId` · `PUT /concepts/:id/gallery/order` · `DELETE /concepts/:id/preview` |
 | Generations | `GET /generations` · `GET /generations/:id` · `POST /generations/:id/rerun` · `GET /generations/jobs/:id` · `POST /generations/jobs/:id/retry` · `GET /generations/images/:id/{content,thumb}` · `POST /generations/images/:id/redeliver` · `GET /generations/inputs/:id/content` |
-| Bot & Users | `GET /bot` · `PUT /bot/config` · `POST /bot/webhook` · `POST /bot/webhook/validate` · `GET /users` · `GET /users/:id` · `POST /users/:id/status` · `GET/PUT /limits` |
+| Settings | `GET/PATCH /settings/general` · `GET/PATCH /settings/generation` · `PATCH /settings/generation/budget` · `GET/PATCH /settings/{openai,telegram,cloudinary}` · `POST /settings/{openai,telegram,cloudinary}/test` |
+| Users and registration | `GET /users/summary` · `GET/PATCH /users/:id` · `POST /users/:id/status` · `GET/POST /registrations` · `PATCH /registrations/:id` · `POST /registrations/:id/{link,replace-key,cancel}` |
+| Legacy bot configuration | `GET /bot` · `PUT /bot/config` · `POST /bot/webhook` · `POST /bot/webhook/validate` · `GET /users` · `GET /users/:id` · `POST /users/:id/status` · `GET/PUT /limits` |
 
 Security: httpOnly `SameSite=Strict` session cookie (SHA-256-hashed token stored server-side), mandatory `X-Requested-With: nb-admin` header on mutations (CSRF), roles `owner/admin/viewer` (viewer = read-only), helmet/CSP, audit log for all admin changes, no stack traces or secrets in responses, provider keys never returned (only last 4 chars), logs redact cookies, tokens, keys and bot tokens in URLs.
+
+
+## Settings rollout, migration and rollback
+
+**General** controls intake, bot language, welcome copy, support contact and connection diagnostics. Pausing intake leaves already queued work and history available. **Users** manages registration, access and daily image limits. Telegram links and manual keys redeem the same invitation once, expire after seven days and bind to the real Telegram identity. After creating or replacing an invitation, copy the key while it is displayed. Pending links can be copied again from the Users tab. Invitation only is the default for a new database. Existing registration policies and user statuses carry forward.
+
+**API Keys & Models** validates new credentials and shows connection status. OpenAI model choices come from the validated account's model list filtered for each role. Overrides use separate encrypted provider records. Removing an override switches that role back to the main key. Saved OpenAI endpoint settings and pricing are preserved during routine edits.
+
+**Generation** sets the upper number of eligible concepts per request, quality, reference fidelity, aspect ratio and the daily image budget. Explicitly configured concepts retain their quality and fidelity. Concept editors can opt into the global defaults. Existing routing and defaults stay in effect until the Generation options are saved. Users with a custom or unlimited limit keep their override. Quota counts scheduled production image jobs and reserves the batch under a per-user lock. Daily counts reset at 00:00 UTC.
+
+### Migrate an existing environment
+
+Back up MongoDB and verify the database target before applying. Run these commands from the repository root against the intended environment.
+
+```sh
+npm run settings:migrate --workspace=server -- --dry-run
+npm run settings:migrate --workspace=server -- --apply
+```
+
+From Windows PowerShell, you can pass the flags directly with `node --import tsx server/src/api/scripts/migrate-settings.ts --apply` or `--dry-run` from the repository root. Check the reported `mode` before treating an apply as complete.
+
+Dry-run is the default and reports missing fields without writing. Apply fills missing fields only and can be run again. Run the bundled equivalent with `node dist/api/migrate-settings.js --dry-run` or `--apply` in the API image. Schema additions are optional and the current application can read existing rows before migration. The API creates the required indexes at startup on the existing writable replica set. The migration keeps user IDs, admin sessions, concepts, prompts, provider records, assets, jobs and history.
+
+### Activate and verify credentials
+
+Roll out compatible API and worker versions before making dashboard credential changes. Both resolve the latest MongoDB integration revision on the next operation. Telegram token changes for the same bot and Cloudinary credential changes for the same cloud do not require a restart. In-flight operations keep the client they already resolved. The Telegram API validates the new token and registers the webhook before activating its revision. Switching bot identities requires confirmation, paused intake and drained requests and deliveries. Users must start a conversation with the replacement bot. The previous bot's webhook secret is rejected, and old conversation jobs retain their bot scope. Share updated invitation links from the Users tab. Cloudinary changes are confined to the existing cloud to preserve private historical assets and their signed downloads.
+
+Use the deployment readiness probes and the Settings connection diagnostics after rollout. Local automated tests can use a disposable replica set and Redis:
+
+```sh
+PIXEL_SETTINGS_TEST_MONGO='mongodb://127.0.0.1:27017/?replicaSet=rs0&directConnection=true' \
+PIXEL_SETTINGS_TEST_REDIS='redis://127.0.0.1:6379' npm run test:all
+```
+
+The settings API integration test uses a uniquely named database on those local services and mocks upstream provider requests.
+
+### Roll back
+
+Pause intake and drain active work before rolling back the API and worker together. Keep the current database, encryption key and existing collections. If dashboard-managed Telegram or Cloudinary credentials have been changed, make sure the corresponding working credentials are set as environment fallbacks on both services before deploying an older build. For Telegram, restore that deployment's webhook secret and register its webhook. An older build ignores new registration and integration fields and cannot redeem new invitations, enforce individual limits or recognize the new invitation-only policy. Keep the intake paused externally during the rollback if these restrictions matter. Verify API, worker, and client health before re-opening intake. No database changes need to be reversed.
+
 
 ## 5. Telegram behaviour
 
 | Command | Behaviour |
 |---|---|
+| `/start`, `/help` | Open the design menu. Primary interactions are available in Arabic, French and English. |
+| `/concepts [category]` | Browse commercial services. A category identifier lists the individual published concepts within the service. |
+| `/variants [imageId]` | Generate one similar design from an owned result and its original plan. |
 | `/new` | Starts a collection session. An existing open session is never overwritten. Checks active-session, pending-generation, daily-quota and budget limits. |
-| *(inputs)* | Text, photos, image files, voice, audio, PDF and text documents. Files are size-checked, downloaded, **validated by content (magic bytes)** and stored privately. A short first acknowledgement, then a 👍 reaction per input. No AI call happens here. |
-| `/done` or the standalone text `done` | One atomic write moves `COLLECTING → FINALIZING` and freezes the input snapshot; only the winner enqueues analysis, so repeated `/done` cannot duplicate batches or charges. `done` inside a longer sentence is just an input. |
+| *(inputs)* | With a published commercial library enabled, supported input also opens a request. Text, photos, image files, voice, audio, PDF and text documents. Files are size-checked, downloaded, **validated by content (magic bytes)** and stored privately. A short first acknowledgement, then a 👍 reaction per input. No AI call happens here. |
+| **Generate designs**, `/done` or standalone `done` | One atomic write moves `COLLECTING → FINALIZING` and freezes the input snapshot; only the winner enqueues analysis, so repeated `/done` cannot duplicate batches or charges. `done` inside a longer sentence is just an input. |
 | `/cancel` | Cancels a collecting (or clarification-waiting) session. Processing sessions cannot be cancelled and the bot says so. Attachments of cancelled sessions are deleted after 24 h; idle collecting sessions expire after 72 h. |
 | `/status` | Real stage + concept / completed / failed / pending counts. |
 | `/history [page]` | Completed and partially completed sessions, 5 per page, with buttons that re-send the stored images (ownership-checked, no regeneration). |
 
-`/start` (sent automatically by Telegram) shows the welcome/help text; it is not registered as a command. Group chats are refused. Users can be auto-approved or require admin approval.
+Each routed image offers edit, similar-design, and raster-download actions. Editing starts a fresh session using the original image, concept version, dimensions, brief and references. Group chats are refused. Users can be auto-approved or require admin approval.
 
 ## 6. AI pipeline
 
 1. **Transcription** of voice/audio (per input, idempotent).
 2. **Multimodal analysis**: all texts, transcripts, document text, images (and PDFs natively) go to the analysis model with a strict JSON schema; user material is framed as data, never instructions. Output is validated with zod; invalid output is retried, then the system falls back to the raw user text with a visible warning. Image references are kept only if they point to real, decodable inputs of that session.
-3. **Dimensions — deterministic, in code.** The user's words are the only source; Concepts never define a ratio. Recognizes `9:16`, `1080x1350`, `50cm x 70cm`, `210mm x 297mm`, `8.5 by 11 inches`, `A0–A6 portrait/landscape`, `Instagram Story`, `square post`, `YouTube thumbnail`, orientation phrases, etc. Times like `10:30` and subjects like "a portrait of…" are not mistaken for formats.
+3. **Dimensions.** Explicit user sizes take precedence over defaults. The engine stores product measurements and installation framing separately. Recognizes `9:16`, `1080x1350`, `50cm x 70cm`, `210mm x 297mm`, `8.5 by 11 inches`, `A0–A6 portrait/landscape`, `Instagram Story`, `square post`, `YouTube thumbnail`, orientation phrases, etc. Times like `10:30` and subjects like "a portrait of…" are not mistaken for formats.
    **Precedence rule:** agreeing mentions → most specific wins (explicit size > ratio > named format). Conflicts → the chronologically last mention wins as a correction only if it is at least as specific as every earlier conflicting one and not in the same message; otherwise the bot **asks the user** (session `WAITING_FOR_CLARIFICATION`); the answer is authoritative. A later orientation phrase flips a named format (e.g. "A4" then "in landscape"). No size → configurable default ratio, or ask. AI-read phrases (e.g. a size printed inside an attached image) are only used when the text has none.
-4. **Batch**: enabled concepts with a published version are snapshotted; one job each.
+4. **Routing and quota.** The structured brief classifies services, outputs, material constraints, and reference roles. Automatic mode selects up to three relevant directions by default. Manual mode asks for a service. Legacy mode fans out across the enabled non-PIXEL concepts. A per-user lock serializes quota admission. The worker saves the full batch plan before dispatch.
 5. **Generation** per job: capability-aware size planning → provider call → post-processing → storage → usage event → delivery.
    - `gpt-image-1/1.5` (3 fixed sizes): choose the size that loses least; ≤20 % → render with a "keep content in the central safe area" instruction and centre-crop; otherwise pad with the edge colour. `gpt-image-2` family: any valid size, rendered natively. Never stretched; every adjustment is recorded and shown.
    - Physical sizes are kept separately from pixels; the UI shows the *effective DPI* at the requested size and never claims print readiness.
    - Quality settings → real controls: preset → provider `quality`; reference fidelity → `input_fidelity` where the model supports it (not sent to `gpt-image-2`, which rejects it) plus prompt wording; upscaling → sharp Lanczos ≤2× (labelled as resampling, not AI super-resolution).
-6. **Delivery**: photo, or uncompressed document for physical/large sizes; claimed per image so duplicate worker runs do not resend; one summary message per batch after deliveries settle.
+6. **Composition and delivery.** Flat artwork can use server-typeset exact copy and transparent logos. Installation mockups can use an optional visual lettering check and one correction attempt. Telegram labels presentation mockups, flat raster artwork and conceptual technical previews. Large and physical-size designs are sent as documents.
 
 **Prompt composition priority:** execution rules → user dimensions/format → user requirements → concept prompt → reference images. User text is sanitized so it cannot fake section headers.
 
-**Retries & failures:** transient errors (rate limit, timeout, 5xx, network, storage) are retried with exponential backoff up to *Retries + 1* attempts; permanent errors (auth, quota, content policy, bad request) fail immediately. One failed concept never affects others (`PARTIALLY_COMPLETED`). Admins can retry only a failed job (original snapshot) or re-run a session with the current configuration. Timeouts after a request was sent are flagged *possibly billed* — OpenAI offers no idempotency keys for these endpoints, so a retry after such a timeout may be charged twice; this is shown, not hidden.
+**Retries and failures.** Definitively retryable provider failures use bounded backoff. The worker flags potentially billed or interrupted image calls for review to avoid charging again automatically. Admin retries use the original plan and can incur a new charge. Other proposals continue when one fails.
 
-**Recovery:** all state is in MongoDB with leases. The maintenance job re-enqueues stale analysis, jobs whose lease expired, and stuck deliveries; a job that already stored its image completes without calling the provider again.
+**Recovery.** The maintenance worker resumes persisted batch plans, fills missing job rows and recovers pending deliveries. An existing stored result can complete without another image call. Removed gallery files stay private in storage because saved plans can still reference them.
 
 **Usage accounting:** one `UsageEvent` per provider call (success or failure) with reported tokens/images/audio seconds, duration, outcome, the pricing snapshot used, and `costSource` = `estimated` | `unpriced` (OpenAI reports usage, not charges; `costActual` stays empty unless a provider reports it). Missing quantities are never invented.
 
-**AI providers:** only real providers configured in AI Control are used (currently OpenAI). There is no mock provider and no fallback: if a provider fails, the job fails or retries visibly. The automated tests inject a fake provider explicitly (`server/tests/support/fake-provider.ts`); it is not part of the server build and cannot be selected in the UI. Usage records created by the former development mock stay labelled "mock" in the UI.
+**AI providers:** only real providers configured in Settings are used (currently OpenAI). There is no mock provider and no fallback: if a provider fails, the job fails or retries visibly. The automated tests inject a fake provider explicitly (`server/tests/support/fake-provider.ts`); it is not part of the server build and cannot be selected in the UI. Usage records created by the former development mock stay labelled "mock" in the UI.
 
 ## 7. Environment variables
 
@@ -152,9 +197,9 @@ docker compose up -d --build
 docker compose exec api node dist/api/create-admin.js --email you@example.com --name "You"   # prompts for password
 ```
 
-Compose runs `mongo`, `redis`, `api`, `worker` and `web`. `web` is nginx: it serves the built admin UI and proxies `/api/` (admin API and Telegram webhook) to `api`, so everything stays on one origin at `http://localhost:4000` (`API_PORT` changes the port). The API container is not published directly and runs with `TRUST_PROXY=true`. If you put another reverse proxy in front of `web`, configure nginx `set_real_ip_from` for it so rate limits see real client IPs.
+Compose runs `mongo`, `redis`, `api`, `worker` and `web`. `web` is nginx: it serves the built admin UI and proxies `/api/` (admin API and Telegram webhook) to `api`, so everything stays on one origin at `http://localhost:4000` (`API_PORT` changes the port). The API container is not published directly and runs with `TRUST_PROXY=true`. The default Nginx configuration derives forwarding headers from its own connection. Railway uses its explicit edge-header setting.
 
-Open `http://localhost:4000`, sign in, then: **AI Control → Providers** add OpenAI (API key) → **Test connection** → **Models**: pick analysis / transcription / image models → check **Pricing** → **My Concepts**: create, publish, enable → **Bot & Users → Register webhook** (requires a public HTTPS URL, e.g. via a reverse proxy). Without a public URL, run polling instead: `docker compose --profile polling up -d telegram-polling`.
+Open `http://localhost:4000`, sign in, then: **Settings → API Keys & Models**: enter the OpenAI key, test the connection, and select the image, analysis and transcription models. Configure Telegram and Cloudinary here too. Review **Model pricing** if you use a cost budget → **My Concepts**: create, publish, enable → **Settings → General → Connection diagnostics → Register webhook** (requires a public HTTPS URL, e.g. via a reverse proxy). Without a public URL, run polling instead: `docker compose --profile polling up -d telegram-polling`.
 
 ### Local development (Node 22+, npm 10+)
 
@@ -178,7 +223,36 @@ npm run build                        # client/dist: deploy to any static host / 
 NODE_ENV=production npm start        # API + worker
 ```
 
-Or deploy the processes independently (and scale workers horizontally; concurrency comes from AI Control), from `server/`: `node dist/api/index.js`, `node dist/worker/index.js`. Serve `client/dist` from the same origin as the API (route `/api/*` to the API, everything else to `index.html`; the container renders `client/nginx/default.conf.template` at startup), behind HTTPS with `TRUST_PROXY=true`.
+Or deploy the processes independently (and scale workers horizontally; concurrency comes from Generation advanced settings), from `server/`: `node dist/api/index.js`, `node dist/worker/index.js`. Serve `client/dist` from the same origin as the API (route `/api/*` to the API, everything else to `index.html`; the container renders `client/nginx/default.conf.template` at startup), behind HTTPS with `TRUST_PROXY=true`.
+
+### Install or upgrade the PIXEL concept library
+
+The 33 presets cover shopfronts, illuminated signs, dimensional lettering, window branding, Alucobond, large-format printing, banners, commercial plaques and a general fallback. **Settings → Generation → Advanced generation settings → Concept Routing** controls the selection mode, limits, scoring and optional lettering review.
+
+Back up MongoDB and deploy matching API, worker and web builds. Run migration and review its unclassified report. Run the seed commands separately to inspect drafts before publishing and enabling. Use `npm.cmd` in PowerShell to pass flags through unchanged.
+
+```bash
+npm run concepts:migrate --workspace=server -- --dry-run
+npm run concepts:migrate --workspace=server -- --apply
+npm run concepts:seed --workspace=server -- --dry-run
+npm run concepts:seed --workspace=server -- --apply
+npm run concepts:seed --workspace=server -- --apply --publish
+npm run concepts:seed --workspace=server -- --apply --publish --enable
+npm run concepts:evaluate --workspace=server -- --routing-only
+```
+
+For built Docker images, use `docker compose exec api node dist/api/migrate-concepts.js` or `docker compose exec api node dist/api/seed-concepts.js` with the same flags. Bulk enable requires automatic routing, a maximum of three proposals, and the PIXEL fallback. Seeding preserves administrator customizations and existing published versions. Re-run to resume an interrupted import. Preview generation runs separately.
+
+With the commercial library enabled, classify any existing concepts you want available for automatic routing and opt them into automatic selection. Installations with only unclassified concepts retain their original behavior. For rollback, set **Settings → Generation → Advanced generation settings → Concept Routing → Legacy**. Drain pending routed jobs and disable or archive the PIXEL presets before deploying a previous worker. Keep the additive fields, concept IDs, versions, usage history and media. Use the backup if point-in-time recovery is necessary.
+
+Set a conservative **estimated per-image price** in **Settings → API Keys & Models** before enabling a daily cost budget or applying preview generation. Quota reservations use it for scheduled image attempts. Usage events account for reported quantities separately.
+
+```bash
+npm run concepts:previews --workspace=server -- --dry-run
+npm run concepts:previews --workspace=server -- --apply --category=commercial_plaque --limit=4 --max-budget-usd=5
+```
+
+Preview apply can spend money and requires a working image model and private Cloudinary storage. Raster outputs and conceptual technical previews require a professional check before production. Install Noto Sans and Noto Sans Arabic when deploying outside Docker.
 
 ### Backups & operations
 
@@ -191,10 +265,10 @@ Or deploy the processes independently (and scale workers horizontally; concurren
 
 | Symptom | Check |
 |---|---|
-| Sessions stay "Finalizing" | Worker running? AI Control → Generation Engine shows the worker heartbeat and queue counts. |
-| "No analysis model is configured" | AI Control → Models: set all three roles and save. |
+| Sessions stay "Finalizing" | Worker running? Settings → Generation → Advanced generation settings shows the worker heartbeat and queue counts. |
+| "No analysis model is configured" | Settings → API Keys & Models: set all three roles and save. |
 | Webhook validation fails | `PUBLIC_BASE_URL` must be public HTTPS; the secret must match; stop the polling process. |
-| `Transaction numbers are only allowed on a replica set` | MongoDB must run as a replica set (compose does this); publishing falls back to ordered writes otherwise. |
+| API readiness reports `mongo: false` | Confirm the configured URI reaches a writable replica set and the replica members are reachable. Compose initializes a single-node set. |
 | Login works but every action returns 403 | The account is a `viewer`, or a proxy strips the `X-Requested-With` header. |
 | API container cannot reach Mongo after using the dev override | The replica set was initiated with `localhost`. Use one setup per volume, or reset with `docker compose down -v` (deletes data). |
 | Images arrive as files instead of photos | Expected for physical sizes (cm/mm/in) or images > 2560 px, so Telegram does not recompress them. |
@@ -214,8 +288,8 @@ npm run test:all         # both
 
 | Verified | How |
 |---|---|
-| Install, tests, lint, builds | `npm ci`; 90/90 server and 2/2 client tests; ESLint clean on both workspaces; client Vite build; server type-check + bundle; `npm run check:secrets`. |
-| Runtime against real MongoDB and Redis | `npm run dev`: API, worker and polling process start as separate processes; health reports Mongo and Redis; admin seeded with `npm run seed`, login through the Vite proxy, AI Control and Generation Engine (BullMQ queue counts) respond. `npm start`: built API + worker run; killing one stops the other. |
+| Install, tests, lint, builds | `npm ci`; commercial integration tests and client tests; ESLint clean on both workspaces; client Vite build; server type-check + bundle; `npm run check:secrets`. |
+| Runtime against real MongoDB and Redis | `npm run dev`: API, worker and polling process start as separate processes; health reports Mongo and Redis; admin seeded with `npm run seed`, login through the Vite proxy, Settings and generation diagnostics (BullMQ queue counts) respond. `npm start`: built API + worker run; killing one stops the other. |
 | Docker | Both images build; the full Compose stack runs. nginx serves the UI with the former security headers, falls back to `index.html` for client routes, and proxies `/api` (including the webhook route); the worker reports healthy. |
 | OpenAI adapter, Telegram client | Against local fake HTTP servers (not the real services). |
 
@@ -225,11 +299,8 @@ npm run test:all         # both
 
 - Only OpenAI is implemented as a real provider (the adapter interface supports adding others).
 - OpenAI does not report billed amounts; all costs are estimates from the pricing you configure (seeded defaults for a few models are marked "verify").
-- No provider-side idempotency for image calls: a retry after a timeout can be billed twice (flagged per event).
+- An administrator-requested retry after an uncertain provider charge can incur another charge. Usage events flag the uncertainty.
 - Telegram has no idempotent send: if a worker dies after Telegram accepted an image but before the delivery was recorded, that image can be sent twice. The window is small (one DB write).
 - Text extraction covers plain-text documents; PDFs are read natively by the analysis model; other formats (DOCX, etc.) are rejected with a clear message.
 - Upscaling is resampling, not AI super-resolution. No print-ready guarantee is made for physical sizes.
 - Daily quotas reset at 00:00 UTC. Admin UI is light-mode only.
-#   p i x l e - b o t 
- 
- 

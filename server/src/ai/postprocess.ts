@@ -125,16 +125,15 @@ export async function applySizePlan(
 }
 
 /** Validate and normalize a reference image (decodes fully, strips metadata, caps size). */
-export async function normalizeReferenceImage(input: Buffer, maxEdge = 2048): Promise<{ data: Buffer; mime: 'image/png' | 'image/jpeg'; width: number; height: number }> {
+export async function normalizeReferenceImage(input: Buffer, maxEdge = 2048, preserveAlpha = false): Promise<{ data: Buffer; mime: 'image/png' | 'image/jpeg'; width: number; height: number }> {
   const meta = await sharp(input, { failOn: 'error' }).metadata();
   if (!meta.width || !meta.height) throw new Error('Image has no dimensions');
-  const out = await sharp(input, { failOn: 'error' })
-    .rotate()
-    .resize({ width: maxEdge, height: maxEdge, fit: 'inside', withoutEnlargement: true })
-    .flatten({ background: '#ffffff' })
-    .jpeg({ quality: 90 })
+  const pipeline = sharp(input, { failOn: 'error' }).rotate()
+    .resize({ width: maxEdge, height: maxEdge, fit: 'inside', withoutEnlargement: true });
+  const alpha = preserveAlpha && meta.hasAlpha;
+  const out = await (alpha ? pipeline.png() : pipeline.flatten({ background: '#ffffff' }).jpeg({ quality: 90 }))
     .toBuffer({ resolveWithObject: true });
-  return { data: out.data, mime: 'image/jpeg', width: out.info.width, height: out.info.height };
+  return { data: out.data, mime: alpha ? 'image/png' : 'image/jpeg', width: out.info.width, height: out.info.height };
 }
 
 export interface StorableImage {

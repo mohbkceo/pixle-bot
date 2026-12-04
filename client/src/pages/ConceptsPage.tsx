@@ -4,13 +4,15 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { z } from 'zod';
+import { SERVICE_IDS, SERVICES } from '@nb/shared';
+import { conceptMediaUrl } from './ConceptCommercialPanels';
 import { Archive, ArchiveRestore, Copy, FlaskConical, MoreHorizontal, Plus, Search, Sparkles, Trash2 } from 'lucide-react';
 import { api, errorText } from '../lib/api';
 import { num, relative } from '../lib/format';
 import type { ConceptDetail, ConceptListItem } from '../lib/types';
-import { Badge, Button, ConfirmDialog, Dialog, EmptyState, ErrorState, Field, Input, Notice, PageHeader, Segmented, Spinner, Switch, Textarea, cx, useToast } from '../components/ui';
+import { Badge, Button, ConfirmDialog, Dialog, EmptyState, ErrorState, Field, Input, Notice, PageHeader, Select, Segmented, Spinner, Switch, Textarea, cx, useToast } from '../components/ui';
 
-type Filter = 'active' | 'enabled' | 'archived';
+type Filter = 'active' | 'enabled' | 'disabled' | 'archived';
 
 export const QUALITY_LABEL = {
   preset: { standard: 'Standard', high: 'High' },
@@ -22,6 +24,9 @@ export function ConceptsPage({ canEdit }: { canEdit: boolean }) {
   const toast = useToast();
   const [filter, setFilter] = useState<Filter>('active');
   const [search, setSearch] = useState('');
+  const [category, setCategory] = useState('');
+  const [selection, setSelection] = useState('');
+  const [compact, setCompact] = useState(false);
   const [creating, setCreating] = useState(false);
   const [confirm, setConfirm] = useState<{ kind: 'archive' | 'delete'; c: ConceptListItem } | null>(null);
   const q = useQuery({ queryKey: ['concepts', 'all'], queryFn: () => api.get<ConceptListItem[]>('/concepts?includeArchived=1') });
@@ -55,9 +60,11 @@ export function ConceptsPage({ canEdit }: { canEdit: boolean }) {
   const items = useMemo(() => {
     const s = search.trim().toLowerCase();
     return (q.data ?? [])
-      .filter((c) => (filter === 'archived' ? c.archived : !c.archived && (filter === 'active' || c.enabled)))
-      .filter((c) => !s || c.name.toLowerCase().includes(s) || c.description.toLowerCase().includes(s));
-  }, [q.data, filter, search]);
+      .filter((c) => (filter === 'archived' ? c.archived : !c.archived && (filter === 'active' || c.enabled === (filter === 'enabled'))))
+      .filter((c) => !category || (c.metadata?.category ?? 'unclassified') === category)
+      .filter((c) => !selection || !!c.metadata?.automatic === (selection === 'auto'))
+      .filter((c) => !s || c.name.toLowerCase().includes(s) || c.description.toLowerCase().includes(s) || c.metadata?.style.toLowerCase().includes(s));
+  }, [q.data, filter, search, category, selection]);
   const counts = useMemo(() => {
     const all = q.data ?? [];
     return { active: all.filter((c) => !c.archived).length, enabled: all.filter((c) => c.enabled && !c.archived).length, archived: all.filter((c) => c.archived).length };
@@ -67,7 +74,7 @@ export function ConceptsPage({ canEdit }: { canEdit: boolean }) {
     <>
       <PageHeader
         title="My Concepts"
-        description="Each enabled concept produces exactly one independent image for every completed Telegram session."
+        description="Manage the creative directions available for commercial design requests."
         actions={canEdit && <Button variant="primary" icon={<Plus className="size-4" />} onClick={() => setCreating(true)}>New concept</Button>}
       />
 
@@ -79,6 +86,7 @@ export function ConceptsPage({ canEdit }: { canEdit: boolean }) {
           options={[
             { value: 'active', label: `All · ${counts.active}` },
             { value: 'enabled', label: `Enabled · ${counts.enabled}` },
+            { value: 'disabled', label: 'Disabled' },
             { value: 'archived', label: `Archived · ${counts.archived}` },
           ]}
         />
@@ -86,13 +94,16 @@ export function ConceptsPage({ canEdit }: { canEdit: boolean }) {
           <Search className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-ink-3" />
           <Input aria-label="Search concepts" placeholder="Search" value={search} onChange={(e) => setSearch(e.target.value)} className="h-9 pl-9" />
         </div>
+        <Select className="w-auto" aria-label="Category" value={category} onChange={(event) => setCategory(event.target.value)}>
+          <option value="">All categories</option>
+          {SERVICE_IDS.map((id) => <option key={id} value={id}>{SERVICES[id].label.en}</option>)}
+          <option value="unclassified">Unclassified</option>
+        </Select>
+        <Select className="w-auto" aria-label="Selection eligibility" value={selection} onChange={(event) => setSelection(event.target.value)}>
+          <option value="">All selection modes</option><option value="auto">Automatic</option><option value="manual">Manual</option>
+        </Select>
+        <Button size="sm" onClick={() => setCompact(!compact)}>{compact ? 'Card view' : 'List view'}</Button>
       </div>
-
-      {filter !== 'archived' && counts.enabled > 0 && (
-        <p className="mb-4 text-[13px] text-ink-2">
-          <strong className="text-ink">{counts.enabled}</strong> enabled → each completed session generates <strong className="text-ink">{counts.enabled} image{counts.enabled === 1 ? '' : 's'}</strong>.
-        </p>
-      )}
 
       {q.isPending ? (
         <Spinner />
@@ -100,16 +111,17 @@ export function ConceptsPage({ canEdit }: { canEdit: boolean }) {
         <ErrorState error={q.error} retry={() => q.refetch()} />
       ) : items.length === 0 ? (
         <div className="rounded-xl border border-dashed border-line-strong bg-surface">
-          <EmptyState icon={<Sparkles className="size-5" />} title={filter === 'archived' ? 'No archived concepts' : search ? 'No matching concepts' : 'No concepts yet'} action={canEdit && filter !== 'archived' && !search && <Button variant="primary" onClick={() => setCreating(true)}>Create your first concept</Button>}>
+          <EmptyState icon={<Sparkles className="size-5" />} title={filter === 'archived' ? 'No archived concepts' : search || category || selection ? 'No matching concepts' : 'No concepts yet'} action={canEdit && filter !== 'archived' && !search && <Button variant="primary" onClick={() => setCreating(true)}>Create your first concept</Button>}>
             {filter !== 'archived' && !search && 'A concept is a versioned prompt that describes one image treatment, e.g. “Minimal product poster”.'}
           </EmptyState>
         </div>
       ) : (
-        <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
+        <div className={cx('grid gap-4', !compact && 'md:grid-cols-2 xl:grid-cols-3')}>
           {items.map((c) => (
             <ConceptCard
               key={c.id}
               c={c}
+              compact={compact}
               canEdit={canEdit}
               onToggle={() => toggle.mutate(c)}
               onAction={(kind) => (kind === 'archive' || kind === 'delete' ? setConfirm({ kind, c }) : action.mutate({ c, kind }))}
@@ -136,19 +148,21 @@ export function ConceptsPage({ canEdit }: { canEdit: boolean }) {
   );
 }
 
-function ConceptCard({ c, canEdit, onToggle, onAction }: { c: ConceptListItem; canEdit: boolean; onToggle: () => void; onAction: (k: 'duplicate' | 'archive' | 'restore' | 'delete') => void }) {
+function ConceptCard({ c, compact, canEdit, onToggle, onAction }: { c: ConceptListItem; compact: boolean; canEdit: boolean; onToggle: () => void; onAction: (k: 'duplicate' | 'archive' | 'restore' | 'delete') => void }) {
   const [menu, setMenu] = useState(false);
   const navigate = useNavigate();
   const canEnable = !!c.publishedVersion && !c.archived;
   return (
-    <article className={cx('group flex flex-col rounded-xl border bg-surface transition-colors hover:border-line-strong', c.enabled ? 'border-line' : 'border-line')}>
+    <article className={cx('group flex flex-col rounded-xl border bg-surface transition-colors hover:border-line-strong', 'border-line')}>
+      {c.preview && !compact && <Link to={`/concepts/${c.id}`}><img src={conceptMediaUrl(c.id, c.preview.id)} alt="" loading="lazy" className="aspect-[16/8] w-full rounded-t-xl object-cover" /></Link>}
       <div className="flex items-start justify-between gap-3 p-4 pb-3">
         <Link to={`/concepts/${c.id}`} className="min-w-0 flex-1">
           <div className="flex items-center gap-2">
             <span className={cx('size-2 shrink-0 rounded-full', c.archived ? 'bg-ink-3' : c.enabled ? 'bg-good' : 'bg-line-strong')} aria-hidden />
             <h3 className="truncate font-semibold group-hover:underline">{c.name}</h3>
           </div>
-          <p className="mt-1 line-clamp-2 min-h-[2.6em] text-[13px] text-ink-2">{c.description || <span className="text-ink-3">No description</span>}</p>
+          <p className="mt-1 text-xs text-ink-3">{c.metadata?.category ? SERVICES[c.metadata.category].label.en : 'Unclassified'}{c.metadata?.style ? ` · ${c.metadata.style}` : ''}</p>
+          <p className="mt-1 line-clamp-2 text-[13px] text-ink-2">{c.description || <span className="text-ink-3">No description</span>}</p>
         </Link>
         {!c.archived && (
           <Switch
@@ -156,12 +170,10 @@ function ConceptCard({ c, canEdit, onToggle, onAction }: { c: ConceptListItem; c
             onChange={onToggle}
             disabled={!canEdit || (!c.enabled && !canEnable)}
             label={`${c.enabled ? 'Disable' : 'Enable'} ${c.name}`}
-            title={!canEnable && !c.enabled ? 'Publish a prompt version before enabling' : c.enabled ? 'Enabled — generates one image per session' : 'Disabled — creates no jobs'}
+            title={!canEnable && !c.enabled ? 'Publish a prompt version before enabling' : c.enabled ? 'Enabled for routing' : 'Disabled — creates no jobs'}
           />
         )}
       </div>
-
-      <div className="mx-4 rounded-lg bg-sunken px-3 py-2 font-mono text-[12px] leading-relaxed text-ink-2 line-clamp-3 min-h-[4.2em]">{c.promptPreview || '—'}</div>
 
       <div className="flex flex-wrap items-center gap-1.5 px-4 pt-3">
         {c.archived ? <Badge>Archived</Badge> : c.enabled ? <Badge tone="good">Enabled</Badge> : <Badge>Disabled</Badge>}

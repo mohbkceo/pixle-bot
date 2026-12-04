@@ -44,7 +44,7 @@ export function GenerationDetailPage({ canEdit }: { canEdit: boolean }) {
             <StatusBadge status={s.status} />
           </div>
           <p className="mt-1 text-ink-2">
-            {user ? <Link className="hover:underline" to={`/bot?tab=users&user=${user.id}`}>{user.username ? `@${user.username}` : user.displayName}</Link> : 'Unknown user'} · started {dateTime(s.startedAt)}
+            {user ? <Link className="hover:underline" to={`/settings/users?user=${user.id}`}>{user.username ? `@${user.username}` : user.displayName}</Link> : 'Unknown user'} · started {dateTime(s.startedAt)}
           </p>
         </div>
         {canEdit && terminal && s.analysis && (
@@ -80,7 +80,17 @@ export function GenerationDetailPage({ canEdit }: { canEdit: boolean }) {
 
       <div className="grid gap-5 xl:grid-cols-[minmax(0,1fr)_400px]">
         <div className="min-w-0 space-y-5">
-          <Card title="Generation jobs" description={batches.length > 1 ? `${batches.length} batches (initial + re-runs). Status is derived from the latest batch.` : 'One independent job per concept that was enabled when the session finished.'} padded={false}>
+          {batches.some((batch) => batch.routing) && <Card title="Routing decisions">
+            <div className="space-y-3">
+              {batches.filter((batch) => batch.routing).map((batch) => <details key={batch.id} className="rounded-md border border-line p-3">
+                <summary className="cursor-pointer capitalize">{batch.routing!.primaryService.replaceAll('_', ' ')} · {batch.jobCount} selected{batch.routing!.fallbackUsed ? ' · fallback' : ''}</summary>
+                <p className="mt-2 text-xs text-ink-3">Classification confidence {Math.round(batch.routing!.classificationConfidence * 100)}%{batch.outputMode ? ` · ${batch.outputMode.replaceAll('_', ' ')}` : ''}</p>
+                {batch.parentImageId && <a className="text-sm underline" href={`/api/v1/generations/images/${batch.parentImageId}/content`}>Original design</a>}
+                <ul className="mt-2 max-h-60 space-y-1 overflow-auto text-xs">{batch.routing!.candidates.map((candidate) => <li key={candidate.conceptId}>{candidate.slug ?? candidate.conceptId} · {candidate.exclusion?.replaceAll('_', ' ') ?? candidate.score}{batch.routing!.selected.includes(candidate.conceptId) ? ' · selected' : ''}</li>)}</ul>
+              </details>)}
+            </div>
+          </Card>}
+          <Card title="Generation jobs" description={batches.length > 1 ? `${batches.length} batches (initial + re-runs). Status is derived from the latest batch.` : 'One generation job per selected concept.'} padded={false}>
             {jobs.length === 0 ? (
               <p className="p-4 text-ink-3">{ACTIVE.includes(s.status) || s.status === 'COLLECTING' ? 'Jobs are created after the analysis completes.' : 'No jobs were created.'}</p>
             ) : (

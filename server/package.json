@@ -7,6 +7,11 @@
     "dev": "concurrently -n api,worker,telegram -c cyan,magenta,yellow \"tsx watch src/api/index.ts\" \"tsx watch src/worker/index.ts\" \"tsx watch src/telegram/index.ts\"",
     "build": "tsc -p tsconfig.json && node scripts/build.mjs",
     "start": "concurrently -n api,worker -c cyan,magenta --kill-others \"node dist/api/index.js\" \"node dist/worker/index.js\"",
+    "concepts:seed": "tsx src/api/scripts/seed-concepts.ts",
+    "settings:migrate": "tsx src/api/scripts/migrate-settings.ts",
+    "concepts:migrate": "tsx src/api/scripts/migrate-concepts.ts",
+    "concepts:evaluate": "tsx src/api/scripts/evaluate-concepts.ts",
+    "concepts:previews": "tsx src/api/scripts/generate-concept-previews.ts",
     "seed": "tsx src/api/scripts/create-admin.ts",
     "test": "node --import tsx --test --test-concurrency=1 \"tests/**/*.test.ts\"",
     "lint": "eslint ."

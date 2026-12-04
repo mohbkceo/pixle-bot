@@ -1,8 +1,9 @@
+import { registrationHash } from '../registration';
 import { randomUUID } from 'node:crypto';
-import { ACTIVE_SESSION_STATUSES, IMAGE_EXTENSIONS, PROCESSING_SESSION_STATUSES, errorMessage, sniffMedia, type InputKind, type Limits } from '../../shared';
-import type { Clock, JobQueue, Logger, ObjectStorage, RateLimiter, Store, TelegramApi } from '../ports';
+import { dailyLimit, DEFAULT_ONBOARDING, type BotConfig, ACTIVE_SESSION_STATUSES, IMAGE_EXTENSIONS, PROCESSING_SESSION_STATUSES, errorMessage, sniffMedia, SERVICE_IDS, SERVICES, DEFAULT_ROUTING, type ServiceCategory, type DesignLocale, type InputKind, type Limits } from '../../shared';
+import type { Clock, InlineButton, JobQueue, Logger, ObjectStorage, RateLimiter, Store, TelegramApi } from '../ports';
 import type { SessionRec, StoredFile, TelegramUserRec } from '../records';
-import { STAGE_LABELS, msg } from './messages';
+import { designActions, designCopy, designLocale, designMenu, STAGE_LABELS, msg, onboardingCopy } from './messages';
 
 /* Minimal Telegram Bot API update shapes (only the fields we use). */
 export interface TgUser { id: number; is_bot?: boolean; first_name?: string; last_name?: string; username?: string; language_code?: string }
@@ -37,6 +38,7 @@ export interface BotDeps {
   logger: Logger;
   clock: Clock;
   rateLimiter: RateLimiter;
+  namespace?: string;
 }
 
 const HISTORY_PAGE = 5;
@@ -73,7 +75,7 @@ export class TelegramBot {
     return this.d.clock.now();
   }
 
-  private async reply(chatId: number, text: string, buttons?: Array<Array<{ text: string; callbackData: string }>>): Promise<void> {
+  private async reply(chatId: number, text: string, buttons?: InlineButton[][]): Promise<void> {
     try {
       await this.d.telegram.sendMessage(chatId, text, buttons ? { buttons } : undefined);
     } catch (e) {
@@ -84,63 +86,107 @@ export class TelegramBot {
   /** Entry point. Throws only on infrastructure failures (so the webhook can answer 500 and Telegram retries). */
   async handleUpdate(update: TgUpdate): Promise<'processed' | 'duplicate' | 'ignored'> {
     const type = update.message ? 'message' : update.callback_query ? 'callback_query' : update.edited_message ? 'edited_message' : 'other';
-    const claim = await this.d.store.claimTelegramUpdate(update.update_id, type, this.now());
+    const updateKey = this.d.namespace ? this.d.namespace + ':' + update.update_id : update.update_id;
+    const claim = await this.d.store.claimTelegramUpdate(updateKey, type, this.now());
     if (claim === 'duplicate') return 'duplicate';
     await this.d.store.noteTelegramActivity(this.now());
     try {
       let result: 'processed' | 'ignored' = 'ignored';
       if (update.message) result = await this.onMessage(update.message);
       else if (update.callback_query) result = await this.onCallback(update.callback_query);
-      await this.d.store.completeTelegramUpdate(update.update_id, true, null);
+      await this.d.store.completeTelegramUpdate(updateKey, true, null);
       return result;
     } catch (e) {
       this.d.logger.error({ updateId: update.update_id, err: errorMessage(e) }, 'telegram update failed');
-      await this.d.store.completeTelegramUpdate(update.update_id, false, errorMessage(e).slice(0, 500)).catch(() => undefined);
+      await this.d.store.completeTelegramUpdate(updateKey, false, errorMessage(e).slice(0, 500)).catch(() => undefined);
       const chatId = update.message?.chat.id ?? update.callback_query?.message?.chat.id;
       if (chatId) await this.reply(chatId, msg.internalError);
       return 'processed';
     }
   }
 
-  private async authorize(from: TgUser | undefined, chat: TgChat): Promise<TelegramUserRec | null> {
-    if (!from || from.is_bot) return null;
-    if (chat.type !== 'private') {
+  private locale(user: { languageCode?: string | null }, config: BotConfig, content = '') {
+    return config.language && config.language !== 'automatic' ? config.language : designLocale(user.languageCode, content);
+  }
+
+  private contact(config: BotConfig, locale: DesignLocale): InlineButton[][] {
+    const value = config.supportContact;
+    return value ? [[{ text: onboardingCopy[locale].contact, callbackData: '', url: value.startsWith('@') ? `https://t.me/${value.slice(1)}` : value }]] : [];
+  }
+
+  private async identify(from: TgUser | undefined, chat: TgChat) {
+    if (!from || from.is_bot || !Number.isSafeInteger(from.id) || from.id <= 0) return null;
+    if (chat.type !== 'private' || chat.id !== from.id) {
       await this.reply(chat.id, msg.notPrivate);
       return null;
     }
-    const settings = await this.d.store.getBotSettings();
-    const user = await this.d.store.upsertTelegramUser(profileOf(from, chat.id), settings.config.newUserPolicy === 'auto_approve' ? 'active' : 'pending', this.now());
-    if (user.status === 'blocked') {
+    const profile = profileOf(from, chat.id);
+    const existing = await this.d.store.findTelegramUser(from.id);
+    if (existing?.status === 'blocked') {
       await this.reply(chat.id, msg.blocked);
       return null;
     }
-    if (user.status === 'pending') {
-      await this.reply(chat.id, msg.pending);
+    if (!(await this.d.rateLimiter.hit(`tg:${from.id}`, RATE_LIMIT.count, RATE_LIMIT.windowSec))) {
+      if (await this.d.rateLimiter.hit(`tg-notice:${from.id}`, 1, RATE_LIMIT.windowSec)) await this.reply(chat.id, msg.rateLimited);
       return null;
     }
-    if (!(await this.d.rateLimiter.hit(`tg:${user.telegramId}`, RATE_LIMIT.count, RATE_LIMIT.windowSec))) {
-      // Notify once per window, then drop silently.
-      if (await this.d.rateLimiter.hit(`tg-notice:${user.telegramId}`, 1, RATE_LIMIT.windowSec)) await this.reply(chat.id, msg.rateLimited);
+    return { profile, existing, config: (await this.d.store.getBotSettings()).config };
+  }
+
+  private async access(identity: NonNullable<Awaited<ReturnType<TelegramBot['identify']>>>): Promise<TelegramUserRec | null> {
+    const { profile, config, existing } = identity;
+    const locale = this.locale(profile, config);
+    let user = existing || config.newUserPolicy !== 'invitation_only'
+      ? await this.d.store.upsertTelegramUser(profile, config.newUserPolicy === 'auto_approve' ? 'active' : 'pending', this.now())
+      : null;
+    if (user?.status === 'pending' && config.newUserPolicy === 'auto_approve') user = await this.d.store.activatePendingTelegramUser(user.id);
+    if (user?.status === 'blocked') return null;
+    if (user?.status !== 'active') {
+      const copy = onboardingCopy[locale];
+      const approval = config.newUserPolicy === 'require_approval';
+      const buttons = [[{ text: approval ? copy.request : copy.enter, callbackData: approval ? 'registration:approval' : 'registration:key' }]];
+      await this.reply(profile.chatId, approval ? [copy.unregistered, copy.pending].join('\n\n') : copy.unregistered, [...buttons, ...this.contact(config, locale)]);
       return null;
     }
     return user;
   }
 
   private async onMessage(m: TgMessage): Promise<'processed' | 'ignored'> {
-    const user = await this.authorize(m.from, m.chat);
-    if (!user) return 'ignored';
+    const identity = await this.identify(m.from, m.chat);
+    if (!identity) return 'ignored';
+    const { profile, config, existing } = identity;
     const cmd = parseCommand(m.text);
+    const locale = this.locale(profile, config, m.text);
+    const copy = onboardingCopy[locale];
+    const deepLink = cmd?.cmd === 'start' && cmd.args.startsWith('reg_');
+    if (deepLink || cmd?.cmd === 'register' || (existing?.status === 'pending' && existing.awaitingAuthorizationKey && !cmd && m.text)) {
+      const value = deepLink ? cmd!.args.slice(4) : cmd?.args ?? m.text?.trim() ?? '';
+      if (!value && cmd?.cmd === 'register') {
+        const pending = await this.d.store.upsertTelegramUser(profile, 'pending', this.now());
+        await this.d.store.setAwaitingAuthorizationKey(pending.id, true);
+        await this.reply(profile.chatId, copy.prompt);
+        return 'processed';
+      }
+      const valid = deepLink ? /^[A-Za-z0-9_-]{32}$/.test(value) : /^[0-9a-f]{32}$/i.test(value);
+      const redeemed = valid ? await this.d.store.redeemRegistration(registrationHash(deepLink ? value : value.toUpperCase()), deepLink ? 'token' : 'key', profile, this.now()) : null;
+      if (redeemed) await this.reply(profile.chatId, [config.welcomeMessage ?? copy.welcome, copy.success].join('\n\n'), designMenu(locale, true));
+      else await this.reply(profile.chatId, copy.invalid, this.contact(config, locale));
+      return 'processed';
+    }
+    const user = await this.access(identity);
+    if (!user) return 'ignored';
     if (cmd) {
       switch (cmd.cmd) {
         case 'new': await this.cmdNew(user); break;
         case 'done': await this.cmdDone(user); break;
+        case 'concepts': await this.cmdServices(user, cmd.args); break;
+        case 'variants': await this.cmdVariants(user, cmd.args); break;
         case 'cancel': await this.cmdCancel(user); break;
         case 'status': await this.cmdStatus(user); break;
+        case 'account': await this.cmdAccount(user, config); break;
+        case 'help': await this.reply(user.chatId, copy.help, this.contact(config, locale)); break;
         case 'history': await this.cmdHistory(user, Number.parseInt(cmd.args, 10) || 1); break;
-        default: {
-          const s = await this.d.store.getBotSettings();
-          await this.reply(user.chatId, msg.help(cmd.cmd === 'start' ? s.config.welcomeMessage : null));
-        }
+        default: await this.reply(user.chatId, cmd.cmd === 'start' ? config.welcomeMessage ?? copy.welcome : copy.help, designMenu(locale));
       }
       return 'processed';
     }
@@ -148,13 +194,44 @@ export class TelegramBot {
     return 'processed';
   }
 
+  private async cmdAccount(user: TelegramUserRec, config: BotConfig) {
+    const { limits } = await this.d.store.getBotSettings();
+    const limit = dailyLimit(user.limitOverride, limits.dailyGenerationQuota);
+    const today = await this.d.store.countUserJobs(user.id, { createdSince: startOfUtcDay(this.now()) });
+    const copy = onboardingCopy[this.locale(user, config)];
+    await this.reply(user.chatId, [copy.authorized, `${copy.today}: ${today} / ${limit || copy.unlimited}`, `${copy.remaining}: ${limit ? Math.max(0, limit - today) : copy.unlimited}`].join('\n'));
+  }
+
+  private async canStart(user: TelegramUserRec): Promise<boolean> {
+    if ((await this.d.store.getTelegramUser(user.id))?.status !== 'active') {
+      await this.reply(user.chatId, msg.blocked);
+      return false;
+    }
+    return !await this.maintenance(user.chatId);
+  }
+
+  private async createSession(user: TelegramUserRec, options: Omit<Parameters<Store['createSession']>[0], 'telegramUserId' | 'chatId' | 'now' | 'telegramNamespace'>) {
+    return this.d.store.withUserQuota(user.id, async () => {
+      if (!await this.canStart(user)) return undefined;
+      return this.d.store.createSession({ ...options, telegramUserId: user.id, chatId: user.chatId, now: this.now(), telegramNamespace: this.d.namespace });
+    });
+  }
+
+  private async maintenance(chatId: number) {
+    const { config } = await this.d.store.getBotSettings();
+    if (config.acceptRequests !== false) return false;
+    await this.reply(chatId, config.maintenanceMessage ?? DEFAULT_ONBOARDING.maintenanceMessage);
+    return true;
+  }
+
   // ------------------------------------------------------------------ limits
 
   private async checkGenerationLimits(user: TelegramUserRec, limits: Limits, upcomingJobs: number): Promise<string | null> {
     const since = startOfUtcDay(this.now());
-    if (limits.dailyGenerationQuota > 0) { // 0 = no daily quota
+    const quota = dailyLimit(user.limitOverride, limits.dailyGenerationQuota);
+    if (quota > 0) {
       const today = await this.d.store.countUserJobs(user.id, { createdSince: since });
-      if (today + upcomingJobs > limits.dailyGenerationQuota) return msg.quotaReached(limits.dailyGenerationQuota);
+      if (today + upcomingJobs > quota) return msg.quotaReached(quota);
     }
     const pending = await this.d.store.countUserJobs(user.id, { statuses: ['PENDING', 'PROCESSING', 'RETRYING'] });
     if (pending + upcomingJobs > limits.maxPendingGenerationsPerUser) return msg.pendingLimit(limits.maxPendingGenerationsPerUser);
@@ -167,36 +244,51 @@ export class TelegramBot {
 
   // ------------------------------------------------------------------ commands
 
-  async cmdNew(user: TelegramUserRec): Promise<void> {
+  async cmdNew(user: TelegramUserRec, requestedService?: ServiceCategory, parent?: { id: string; variation: boolean; locale?: DesignLocale }, requestedConceptId?: string): Promise<void> {
+    if (await this.maintenance(user.chatId)) return;
     const existing = await this.d.store.findSessionByStatus(user.id, ['COLLECTING']);
-    if (existing) return this.reply(user.chatId, msg.sessionExists(existing.inputCount));
+    if (existing) {
+      if (requestedService && !existing.revisionOf) {
+        await this.d.store.transitionSession(existing.id, ['COLLECTING'], 'COLLECTING', { requestedService, requestedConceptId: requestedConceptId ?? null });
+        return this.reply(user.chatId, `${SERVICES[requestedService].label[designLocale(user.languageCode)]}\n${designCopy(existing.locale).intro}`, this.requestButtons(existing));
+      }
+      return this.reply(user.chatId, msg.sessionExists(existing.inputCount));
+    }
     const { limits } = await this.d.store.getBotSettings();
     const active = await this.d.store.countSessions(user.id, ACTIVE_SESSION_STATUSES);
     if (active >= limits.maxActiveSessionsPerUser) return this.reply(user.chatId, msg.activeLimit);
     const limitMsg = await this.checkGenerationLimits(user, limits, 1);
     if (limitMsg) return this.reply(user.chatId, limitMsg);
-    const session = await this.d.store.createSession({ telegramUserId: user.id, chatId: user.chatId, now: this.now() });
+    const { config } = await this.d.store.getBotSettings();
+    const locale = config.language && config.language !== 'automatic' ? config.language : parent?.locale ?? this.locale(user, config);
+    const session = await this.createSession(user, { requestedService, requestedConceptId, revisionOf: parent?.id, variation: parent?.variation, locale });
+    if (session === undefined) return;
     if (!session) {
       const again = await this.d.store.findSessionByStatus(user.id, ['COLLECTING']);
       return this.reply(user.chatId, msg.sessionExists(again?.inputCount ?? 0));
     }
-    await this.reply(user.chatId, msg.sessionStarted);
+    if (parent?.variation) return this.cmdDone(user, session.id);
+    const copy = designCopy(locale);
+    await this.reply(user.chatId, parent ? copy.revision : requestedService ? `${SERVICES[requestedService].label[locale]}\n${copy.intro}` : copy.intro, this.requestButtons(session));
   }
 
-  async cmdDone(user: TelegramUserRec): Promise<void> {
+  async cmdDone(user: TelegramUserRec, expectedSessionId?: string): Promise<void> {
+    if (await this.maintenance(user.chatId)) return;
     const session = await this.d.store.findSessionByStatus(user.id, ['COLLECTING']);
+    if (expectedSessionId && session?.id !== expectedSessionId) return;
     if (!session) {
       const processing = await this.d.store.findSessionByStatus(user.id, PROCESSING_SESSION_STATUSES);
       return this.reply(user.chatId, processing ? msg.alreadyProcessing : msg.noSession);
     }
-    if (session.inputCount === 0) return this.reply(user.chatId, msg.emptySession);
-    const { limits } = await this.d.store.getBotSettings();
-    const concepts = (await this.d.store.listActiveConceptsWithVersions()).length;
-    const limitMsg = await this.checkGenerationLimits(user, limits, concepts);
+    if (session.inputCount === 0 && !session.variation) return this.reply(user.chatId, msg.emptySession);
+    const [{ limits }, { routing }] = await Promise.all([this.d.store.getBotSettings(), this.d.store.getAiSettings()]);
+    const limitMsg = await this.checkGenerationLimits(user, limits, 1);
     if (limitMsg) return this.reply(user.chatId, limitMsg);
+    if (routing?.mode === 'manual' && !session.requestedService && !session.revisionOf) return this.cmdServices(user);
 
     // Atomic: only one /done can win; the input snapshot is frozen in the same write.
-    const finalized = await this.d.store.finalizeSession(session.id, this.now());
+    const finalized = await this.d.store.withUserQuota(user.id, async () => (await this.canStart(user)) ? this.d.store.finalizeSession(session.id, this.now()) : undefined);
+    if (finalized === undefined) return;
     if (!finalized) return this.reply(user.chatId, msg.alreadyProcessing);
     try {
       await this.d.queue.enqueueAnalysis(finalized.id, `analysis-${finalized.id}-1`);
@@ -205,11 +297,12 @@ export class TelegramBot {
       this.d.logger.error({ sessionId: finalized.id, err: errorMessage(e) }, 'enqueue analysis failed');
       return this.reply(user.chatId, msg.queueDelayed);
     }
-    await this.reply(user.chatId, msg.finalized(finalized.finalInputCount ?? finalized.inputCount, concepts));
+    await this.reply(user.chatId, designCopy(session.locale).submitted);
   }
 
-  async cmdCancel(user: TelegramUserRec): Promise<void> {
+  async cmdCancel(user: TelegramUserRec, expectedSessionId?: string): Promise<void> {
     const session = await this.d.store.findSessionByStatus(user.id, ['COLLECTING', 'WAITING_FOR_CLARIFICATION']);
+    if (expectedSessionId && session?.id !== expectedSessionId) return;
     if (!session) {
       const processing = await this.d.store.findSessionByStatus(user.id, PROCESSING_SESSION_STATUSES);
       return this.reply(user.chatId, processing ? msg.cannotCancel : msg.noSession);
@@ -232,7 +325,7 @@ export class TelegramBot {
       const count = (st: string[]) => jobs.filter((j) => st.includes(j.status)).length;
       lines.push(`Concepts: ${jobs.length} · Completed: ${count(['SUCCEEDED'])} · Failed: ${count(['FAILED', 'CANCELLED'])} · Pending: ${count(['PENDING', 'PROCESSING', 'RETRYING'])}`);
     }
-    if (s.status === 'FAILED' && s.failureReason) lines.push(`Reason: ${s.failureReason.slice(0, 200)}`);
+    if (s.status === 'FAILED') lines.push('Please start a new request with /new.');
     await this.reply(user.chatId, lines.join('\n'));
   }
 
@@ -256,18 +349,104 @@ export class TelegramBot {
     await this.reply(user.chatId, lines.join('\n'), buttons);
   }
 
+  private async cmdServices(user: TelegramUserRec, requestedCategory?: string) {
+    const locale = designLocale(user.languageCode);
+    const category = SERVICE_IDS.find((id) => id === requestedCategory);
+    if (category) return this.cmdServiceConcepts(user, category);
+    const buttons = SERVICE_IDS.map((id) => [{ text: SERVICES[id].label[locale], callbackData: `service:${id}` }]);
+    await this.reply(user.chatId, designCopy(locale).browse, buttons);
+  }
+
+  private async cmdServiceConcepts(user: TelegramUserRec, category: ServiceCategory) {
+    const locale = designLocale(user.languageCode);
+    const active = (await this.d.store.listActiveConceptsWithVersions()).filter(({ concept }) => concept.metadata?.category === category);
+    const buttons = [[{ text: designCopy(locale).generate, callbackData: `service:${category}` }], ...active.slice(0, 30).map(({ concept }) => [{ text: concept.name, callbackData: `concept:${concept.id}` }])];
+    await this.reply(user.chatId, SERVICES[category].label[locale], buttons);
+  }
+
+  private async cmdVariants(user: TelegramUserRec, imageId: string) {
+    if (imageId) return this.openDesign(user, imageId, 'similar');
+    const { items } = await this.d.store.listSessionsForUser(user.id, ['COMPLETED', 'PARTIALLY_COMPLETED'], 0, 1);
+    const images = items[0] ? await this.d.store.listImages({ sessionId: items[0].id }) : [];
+    if (!images.length) return this.reply(user.chatId, msg.historyEmpty);
+    const locale = designLocale(user.languageCode);
+    await this.reply(user.chatId, designCopy(locale).similar, images.map((image, index) => [{ text: `${designCopy(locale).similar} ${index + 1}`, callbackData: `similar:${image.id}` }]));
+  }
+
+  private requestButtons(session: SessionRec) {
+    const copy = designCopy(session.locale);
+    return [[{ text: copy.generate, callbackData: `generate:${session.id}` }, { text: copy.cancel, callbackData: `cancel:${session.id}` }]];
+  }
+
+  private async openDesign(user: TelegramUserRec, id: string, action: 'edit' | 'similar' | 'download') {
+    const image = /^[a-f0-9]{24}$/i.test(id) ? await this.d.store.getImage(id) : null;
+    if (!image || image.isTest || image.telegramUserId !== user.id) return this.reply(user.chatId, msg.historyNotFound);
+    if (action === 'download') {
+      const data = await this.d.storage.get(image);
+      const extension = image.mime === 'image/jpeg' ? 'jpg' : image.mime === 'image/webp' ? 'webp' : 'png';
+      return void await this.d.telegram.sendDocument(user.chatId, data, `PIXEL-${image.width}x${image.height}.${extension}`, designCopy(designLocale(user.languageCode)).download);
+    }
+    const { routing = DEFAULT_ROUTING } = await this.d.store.getAiSettings();
+    if (await this.d.store.countDesignRevisions(id) >= routing.revisionLimit) return this.reply(user.chatId, 'The revision limit for this design has been reached.');
+    const original = image.sessionId ? await this.d.store.getSession(image.sessionId) : null;
+    await this.cmdNew(user, undefined, { id, variation: action === 'similar', locale: original?.locale });
+  }
+
   private async onCallback(q: TgCallbackQuery): Promise<'processed' | 'ignored'> {
     const chat = q.message?.chat ?? { id: q.from.id, type: 'private' };
     await this.d.telegram.answerCallback(q.id).catch(() => undefined);
-    const user = await this.authorize(q.from, chat);
-    if (!user || !q.data) return 'ignored';
-    const [kind, arg] = q.data.split(':');
+    const identity = await this.identify(q.from, chat);
+    if (!identity || !q.data) return 'ignored';
+    const { config, profile, existing } = identity;
+    if (q.data.startsWith('registration:') && existing?.status !== 'active') {
+      const user = await this.d.store.upsertTelegramUser(profile, 'pending', this.now());
+      const copy = onboardingCopy[this.locale(profile, config)];
+      if (q.data === 'registration:key' && config.newUserPolicy !== 'auto_approve') {
+        await this.d.store.setAwaitingAuthorizationKey(user.id, true);
+        await this.reply(chat.id, copy.prompt);
+      } else if (q.data === 'registration:approval' && config.newUserPolicy === 'require_approval') {
+        await this.reply(chat.id, copy.pending);
+      }
+      return 'processed';
+    }
+    const user = await this.access(identity);
+    if (!user) return 'ignored';
+    const [kind, arg, extra] = q.data.split(':');
+    if (extra !== undefined) return 'ignored';
+    const id = arg && /^[a-f0-9]{24}$/i.test(arg) ? arg : null;
+    if (kind === 'menu') {
+      if (arg === 'new') await this.cmdNew(user);
+      else if (arg === 'history') await this.cmdHistory(user, 1);
+      else if (arg === 'services') await this.cmdServices(user);
+      else if (arg === 'account') await this.cmdAccount(user, config);
+      else if (arg === 'help') await this.reply(user.chatId, onboardingCopy[this.locale(user, config)].help, this.contact(config, this.locale(user, config)));
+      else return 'ignored';
+      return 'processed';
+    }
+    if (kind === 'concept' && id) {
+      const concept = await this.d.store.getConcept(id);
+      if (concept?.enabled && !concept.archived && concept.publishedVersionId && concept.metadata?.category) await this.cmdNew(user, concept.metadata.category, undefined, id);
+      return 'processed';
+    }
+    if (kind === 'service' && SERVICE_IDS.some((service) => service === arg)) {
+      await this.cmdNew(user, arg as ServiceCategory);
+      return 'processed';
+    }
+    if ((kind === 'generate' || kind === 'cancel') && id) {
+      if (kind === 'generate') await this.cmdDone(user, id);
+      else await this.cmdCancel(user, id);
+      return 'processed';
+    }
+    if ((kind === 'edit' || kind === 'similar' || kind === 'download') && id) {
+      await this.openDesign(user, id, kind);
+      return 'processed';
+    }
     if (kind === 'histp') {
       await this.cmdHistory(user, Number(arg) || 1);
       return 'processed';
     }
-    if (kind === 'hist' && arg) {
-      const session = await this.d.store.getSession(arg);
+    if (kind === 'hist' && id) {
+      const session = await this.d.store.getSession(id);
       // Ownership check: users can only retrieve their own results.
       if (!session || session.telegramUserId !== user.id) {
         await this.reply(user.chatId, msg.historyNotFound);
@@ -279,7 +458,7 @@ export class TelegramBot {
         const buf = await this.d.storage.get(img);
         const cap = `${job?.concept.conceptName ?? 'Image'} · ${img.dimensions.aspectRatio} (from history)`;
         try {
-          await this.d.telegram.sendDocument(user.chatId, buf, `${img.id}.png`, cap);
+          await this.d.telegram.sendDocument(user.chatId, buf, `${img.id}.${img.mime === 'image/jpeg' ? 'jpg' : img.mime === 'image/webp' ? 'webp' : 'png'}`, cap, { buttons: designActions(img.id, session.locale) });
         } catch (e) {
           this.d.logger.warn({ imageId: img.id, err: errorMessage(e) }, 'history resend failed');
         }
@@ -298,11 +477,24 @@ export class TelegramBot {
       session = await this.d.store.findSessionByStatus(user.id, ['WAITING_FOR_CLARIFICATION']);
       if (session) mode = 'clarify';
     }
+    if (mode !== 'clarify' && await this.maintenance(user.chatId)) return;
+    const { limits, config } = await this.d.store.getBotSettings();
+    const locale = this.locale(user, config, m.text ?? m.caption ?? '');
     if (!session) {
       const processing = await this.d.store.findSessionByStatus(user.id, PROCESSING_SESSION_STATUSES);
-      return this.reply(user.chatId, processing ? msg.lateInput : msg.noSessionForInput);
+      if (processing) return this.reply(user.chatId, msg.lateInput);
+      const active = await this.d.store.countSessions(user.id, ACTIVE_SESSION_STATUSES);
+      if (active >= limits.maxActiveSessionsPerUser) return this.reply(user.chatId, msg.activeLimit);
+      const supported = !!(m.text || m.photo?.length || m.voice || m.audio || m.document);
+      const concepts = supported ? await this.d.store.listActiveConceptsWithVersions() : [];
+      if (!concepts.some(({ concept }) => concept.metadata?.category)) return this.reply(user.chatId, msg.noSessionForInput);
+      const limit = await this.checkGenerationLimits(user, limits, 1);
+      if (limit) return this.reply(user.chatId, limit);
+      const created = await this.createSession(user, { locale });
+      if (created === undefined) return;
+      session = created ?? await this.d.store.findSessionByStatus(user.id, ['COLLECTING']);
+      if (!session) return this.reply(user.chatId, msg.activeLimit);
     }
-    const { limits } = await this.d.store.getBotSettings();
 
     // Classify and (for files) download + validate BEFORE reserving a slot.
     let kind: InputKind;
@@ -351,7 +543,10 @@ export class TelegramBot {
       }
       return;
     }
-    if (slot.seq === 1) await this.reply(user.chatId, msg.firstInputAck);
+    if (slot.seq === 1) {
+      await this.d.store.updateSession(session.id, { locale });
+      await this.reply(user.chatId, designCopy(locale).received, this.requestButtons({ ...session, locale }));
+    }
     else await this.d.telegram.setReaction(user.chatId, m.message_id, '👍').catch(() => undefined);
   }
 

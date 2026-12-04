@@ -12,6 +12,8 @@ import { authenticate, authRouter, csrfGuard, readOnlyUnlessAdmin } from './auth
 import { errorMiddleware, h, ok, parse } from './http';
 import { aiRouter } from './routes/ai';
 import { botRouter, limitsRouter, usersRouter } from './routes/bot';
+import { registrationRouter } from './routes/registrations';
+import { settingsRouter } from './routes/settings';
 import { conceptsRouter } from './routes/concepts';
 import { generationsRouter } from './routes/generations';
 import { usageFilterOptions, usageSummary } from './services/usage';
@@ -52,9 +54,12 @@ export function createApp(rt: Runtime): express.Express {
   api.get(
     '/health',
     h(async (_req, res) => {
-      const [mongo, redis, storage] = await Promise.all([mongoPing(), rt.redis.ping().then(() => true).catch(() => false), rt.storage.ping()]);
+      const [mongo, redis, storage, telegramConfigured] = await Promise.all([
+        mongoPing(), rt.redis.ping().then(() => true).catch(() => false), rt.storage.ping().catch(() => false),
+        rt.integrations.read('telegram').then((entry) => !!entry.value).catch(() => false),
+      ]);
       const healthy = mongo && redis && storage;
-      res.status(healthy ? 200 : 503).json({ ok: healthy, data: { mongo, redis, storage, telegramConfigured: !!rt.telegram, time: new Date().toISOString() } });
+      res.status(healthy ? 200 : 503).json({ ok: healthy, data: { mongo, redis, storage, telegramConfigured, time: new Date().toISOString() } });
     }),
   );
 
@@ -66,12 +71,13 @@ export function createApp(rt: Runtime): express.Express {
   api.post(
     '/telegram/webhook',
     h(async (req, res) => {
-      if (!rt.bot || !rt.config.TELEGRAM_WEBHOOK_SECRET) throw new AppError('SERVICE_UNAVAILABLE', 'Telegram bot is not configured');
+      const telegram = await rt.integrations.telegram();
+      if (!telegram?.secret) throw new AppError('SERVICE_UNAVAILABLE', 'Telegram bot is not configured');
       const header = req.get('x-telegram-bot-api-secret-token') ?? '';
-      if (!safeEqual(header, rt.config.TELEGRAM_WEBHOOK_SECRET)) throw new AppError('FORBIDDEN', 'Invalid webhook secret');
+      if (!safeEqual(header, telegram.secret)) throw new AppError('FORBIDDEN', 'Invalid webhook secret');
       const update = parse(updateSchema, req.body) as unknown as TgUpdate;
       // Throws only on infrastructure failure -> non-2xx -> Telegram retries the update later.
-      await rt.bot.handleUpdate(update);
+      await rt.bot(telegram.client, telegram.namespace).handleUpdate(update);
       res.json({ ok: true });
     }),
   );
@@ -88,6 +94,8 @@ export function createApp(rt: Runtime): express.Express {
   admin.use('/generations', generationsRouter(rt));
   admin.use('/bot', botRouter(rt));
   admin.use('/users', usersRouter(rt));
+  admin.use('/settings', settingsRouter(rt));
+  admin.use('/registrations', registrationRouter(rt));
   admin.use('/limits', limitsRouter(rt));
   api.use(admin);
   api.use((_req, _res, next) => next(new AppError('NOT_FOUND', 'Route not found')));

@@ -1,6 +1,11 @@
 import type {
   BotConfig,
   ConceptSnapshot,
+  ConceptMetadata,
+  ReferenceRole,
+  RoutingSettings,
+  ServiceCategory,
+  DesignLocale,
   CostSource,
   DeliveryStatus,
   EngineSettings,
@@ -31,6 +36,10 @@ export interface TelegramUserRec {
   displayName: string;
   languageCode: string | null;
   status: TelegramUserStatus;
+  limitOverride?: import('../shared').LimitOverride;
+  adminDisplayName?: string;
+  registeredAt?: Date;
+  awaitingAuthorizationKey?: boolean;
   lastActivityAt: Date;
   createdAt: Date;
   updatedAt: Date;
@@ -55,8 +64,14 @@ export interface SessionRec {
   id: string;
   telegramUserId: string;
   chatId: number;
+  telegramNamespace?: string;
   status: SessionStatus;
   inputCount: number;
+  requestedService?: ServiceCategory;
+  requestedConceptId?: string | null;
+  revisionOf?: string;
+  variation?: boolean;
+  locale?: DesignLocale;
   /** Frozen at finalization: inputs with seq <= this belong to the immutable snapshot. */
   finalInputCount: number | null;
   analysisAttempt: number;
@@ -121,6 +136,19 @@ export interface SessionInputRec {
   createdAt: Date;
 }
 
+export interface ConceptMedia {
+  id: string;
+  storageKey: string;
+  asset: StoredAsset;
+  role: ReferenceRole;
+  description: string;
+  enabled: boolean;
+  priority: number;
+  createdBy: string | null;
+  createdAt: Date;
+  versionId?: string;
+}
+
 export interface ConceptRec {
   id: string;
   name: string;
@@ -130,7 +158,13 @@ export interface ConceptRec {
   publishedVersionId: string | null;
   latestVersionNumber: number;
   quality: QualitySettings;
+  inheritGenerationDefaults?: boolean;
   generationCount: number;
+  slug?: string;
+  metadata?: ConceptMetadata;
+  preset?: { id: string; revision: number; origin: 'pixel'; baseline: string; promptHash?: string; evaluationInputs: string[] };
+  preview?: ConceptMedia | null;
+  gallery?: ConceptMedia[];
   createdAt: Date;
   updatedAt: Date;
 }
@@ -154,6 +188,16 @@ export interface ReferenceKey {
   storageKey: string;
   asset?: StoredAsset | null;
   role: string;
+  roles?: ReferenceRole[];
+  source?: 'user' | 'concept' | 'original';
+}
+
+export interface BatchPlan {
+  selections: Array<{ concept: ConceptSnapshot; references: ReferenceKey[]; size?: import('../ai').SizePlan }>;
+  routing: import('./concept-router').RoutingDecision;
+  model: ModelSnapshot;
+  engine: Pick<EngineSettings, 'globalInstructions' | 'maxRetries' | 'retryBackoffMs' | 'requestTimeoutMs'>;
+  pricing: ModelPricing | null;
 }
 
 export interface BatchRec {
@@ -164,6 +208,11 @@ export interface BatchRec {
   requirements: ResolvedRequirements;
   referenceKeys: ReferenceKey[];
   jobCount: number;
+  plan?: BatchPlan;
+  parentImageId?: string;
+  telegramUserId?: string;
+  reservedEstimateUsd?: number;
+  jobsInitializedAt?: Date;
   createdBy: string;
   ackSentAt: Date | null;
   summarySentAt: Date | null;
@@ -192,6 +241,8 @@ export interface JobRec {
   status: JobStatus;
   attempts: number;
   maxAttempts: number;
+  estimatedCostUsd?: number;
+  providerStarted?: boolean;
   manualRetries: number;
   leaseExpiresAt: Date | null;
   finalPrompt: string | null;
@@ -228,6 +279,7 @@ export interface GeneratedImageRec {
   bytes: number;
   dimensions: NormalizedDimensions;
   adjustment: SizeAdjustment;
+  qualityWarnings?: string[];
   upscaled: { method: string; factor: number } | null;
   effectiveDpi: number | null;
   isTest: boolean;
@@ -291,11 +343,13 @@ export interface ProviderConfigRec {
 export interface AiSettingsRec {
   roles: ModelRoles;
   engine: EngineSettings;
+  routing?: RoutingSettings;
   pricing: Record<string, ModelPricing>;
   updatedAt: Date;
 }
 
 export interface BotSettingsRec {
+  generation?: Omit<import('../shared').GenerationSettings, 'dailyGenerationQuota'>;
   config: BotConfig;
   limits: Limits;
   lastUpdateAt: Date | null;

@@ -95,14 +95,14 @@ export class FakeTelegram implements TelegramApi {
     this.sent.push({ kind: 'message', chatId, text, ...(opts?.buttons ? { buttons: opts.buttons } : {}) });
     return { messageId: this.nextId++ };
   }
-  async sendPhoto(chatId: number, photo: Buffer, _f: string, caption: string) {
+  async sendPhoto(chatId: number, photo: Buffer, _f: string, caption: string, options?: { buttons?: InlineButton[][] }) {
     this.maybeFail();
-    this.sent.push({ kind: 'photo', chatId, text: caption, bytes: photo.length });
+    this.sent.push({ kind: 'photo', chatId, text: caption, bytes: photo.length, buttons: options?.buttons });
     return { messageId: this.nextId++ };
   }
-  async sendDocument(chatId: number, doc: Buffer, _f: string, caption: string) {
+  async sendDocument(chatId: number, doc: Buffer, _f: string, caption: string, options?: { buttons?: InlineButton[][] }) {
     this.maybeFail();
-    this.sent.push({ kind: 'document', chatId, text: caption, bytes: doc.length });
+    this.sent.push({ kind: 'document', chatId, text: caption, bytes: doc.length, buttons: options?.buttons });
     return { messageId: this.nextId++ };
   }
   async setReaction(chatId: number, _m: number, emoji: string) { this.sent.push({ kind: 'reaction', chatId, text: emoji }); }

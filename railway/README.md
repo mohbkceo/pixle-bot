@@ -54,8 +54,8 @@ Add the following secrets to **server** and **worker**. You can reference the se
 | `MONGODB_URI` | Private URI for the existing writable MongoDB replica set. Use the same database as the current deployment. |
 | `REDIS_URL` | Private Redis URI, for example `${{Redis.REDIS_URL}}` if the Redis service is named `Redis`. |
 | `CREDENTIALS_ENCRYPTION_KEY` | The existing base64-encoded 32-byte key. Keep the same value on both services so the worker can decrypt provider settings. |
-| `CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY`, `CLOUDINARY_API_SECRET` | Existing Cloudinary environment and API credentials. |
-| `TELEGRAM_BOT_TOKEN`, `TELEGRAM_WEBHOOK_SECRET` | Existing Telegram credentials. The API checks the webhook secret. The worker uses the bot token to deliver results. |
+| `CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY`, `CLOUDINARY_API_SECRET` | Existing Cloudinary environment and API credentials as bootstrap fallbacks. |
+| `TELEGRAM_BOT_TOKEN`, `TELEGRAM_WEBHOOK_SECRET` | Existing Telegram credentials as bootstrap fallbacks. Keep them during the initial rollout. |
 
 Reuse the existing MongoDB and Redis deployments if they meet those requirements. For Railway MongoDB HA, use the HAProxy service’s private `MONGO_URL` with its supplied `directConnection=true` option and the existing PIXEL database name. With MongoDB Atlas, use the provided replica-set connection string and the required network access. A standalone MongoDB can respond to pings but does not pass the production readiness check. Use persistent Redis with `maxmemory-policy=noeviction` for BullMQ. Both Redis client paths support IPv4 and IPv6. See [Railway MongoDB HA connection strings](https://docs.railway.com/databases/mongo-ha), [Railway Redis](https://docs.railway.com/databases/redis), and [Railway IPv6 library settings](https://docs.railway.com/networking/private-networking/library-configuration).
 
@@ -70,7 +70,9 @@ Reuse the existing MongoDB and Redis deployments if they meet those requirements
    ```
 
 3. Sign in over HTTPS. The session uses a Secure, HttpOnly, SameSite cookie for the public origin. If the database is brand new, create the first admin from a shell in the server service with `node dist/api/create-admin.js --email your-admin@example.com --name "Your Name"`. Existing databases keep their administrators and sessions.
-4. In **Bot & Users**, confirm the expected webhook is `https://pixle.tamqo.com/api/v1/telegram/webhook`. If that URL changed, register it from the admin UI using the current Telegram credentials. Use webhook mode on Railway. The optional Telegram polling process is for local development.
-5. Check the worker heartbeat and queues in **AI Control → Generation Engine**. The public `/api/v1/health` endpoint also checks Cloudinary. Railway probes gate deployment activation and run during rollout. See [Railway health checks](https://docs.railway.com/deployments/healthchecks).
+4. In **Settings → General → Connection diagnostics**, confirm the expected webhook is `https://pixle.tamqo.com/api/v1/telegram/webhook`. If that URL changed, register it from the admin UI using the current Telegram credentials. Use webhook mode on Railway. The optional Telegram polling process is for local development.
+5. Check the worker heartbeat and queues in **Settings → Generation → Advanced generation settings**. The public `/api/v1/health` endpoint also checks Cloudinary. Railway probes gate deployment activation and run during rollout. See [Railway health checks](https://docs.railway.com/deployments/healthchecks).
 
 For local Docker Compose the browser port remains `API_PORT` (default `4000`). Nginx listens on container port `80` and proxies to `http://api:4000`. For a rollback, use the previous compatible API and worker deployments and keep the client’s domain target port synchronized with the container listener.
+
+Deploy the new API and worker together before activating dashboard-managed credentials. Both services need the same MongoDB database and encryption key. Telegram and Cloudinary credentials apply on the next operation without a restart. See the [settings migration and rollback procedure](../README.md#settings-rollout-migration-and-rollback).

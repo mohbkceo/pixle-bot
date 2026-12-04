@@ -281,7 +281,7 @@ test('Retryable provider errors are retried with a bounded budget', async () => 
   await h2.drain();
   const [j2] = await h2.store.listJobs({ sessionId: (await sessionOf(h2)).id });
   assert.equal(j2!.status, 'FAILED');
-  assert.equal(j2!.attempts, 3, 'maxRetries (2) + 1 attempts, then stop');
+  assert.equal(j2!.attempts, 1, 'an uncertain provider charge is not repeated automatically');
   assert.ok([...h2.store.usage.values()].filter((u) => u.jobId === j2!.id).every((u) => u.billingUncertain && u.outcome === "failure"));
   assert.equal((await sessionOf(h2)).status, 'FAILED');
 });

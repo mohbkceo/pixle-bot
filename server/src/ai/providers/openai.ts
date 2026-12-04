@@ -121,7 +121,7 @@ export class OpenAiProvider implements AiProvider {
       if (name === 'TimeoutError' || name === 'AbortError') {
         throw new ProviderError('timeout', `Request timed out after ${init.timeoutMs} ms`, { billingUncertain: init.billable });
       }
-      throw new ProviderError('unavailable', `Network error contacting provider: ${(e as Error)?.message ?? 'unknown'}`, { billingUncertain: init.billable });
+      throw new ProviderError('unavailable', `Network error contacting provider: ${(e as Error)?.message?.replaceAll(this.apiKey, '[redacted]') ?? 'unknown'}`, { billingUncertain: init.billable });
     }
     const requestId = res.headers.get('x-request-id');
     const text = await res.text();
@@ -132,7 +132,11 @@ export class OpenAiProvider implements AiProvider {
       if (!res.ok) throw classifyHttp(res.status, null, init.billable);
       throw new ProviderError('invalid_response', 'Provider returned non-JSON response');
     }
-    if (!res.ok) throw classifyHttp(res.status, body as never, init.billable);
+    if (!res.ok) {
+      const failure = body as { error?: { message?: string; code?: string; type?: string } } | null;
+      if (typeof failure?.error?.message === 'string') failure.error.message = failure.error.message.replaceAll(this.apiKey, '[redacted]');
+      throw classifyHttp(res.status, failure, init.billable);
+    }
     return { data: body as T, requestId };
   }
 

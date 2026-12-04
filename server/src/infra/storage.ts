@@ -90,14 +90,22 @@ function describe(e: unknown): { message: string; httpCode: number | null } {
 export class CloudinaryStorage implements ObjectStorage {
   private pingCache: { at: number; ok: boolean } | null = null;
   readonly maxImageBytes: number;
+  private readonly credentials: { cloud_name: string; api_key: string; api_secret: string; secure: true };
 
   constructor(
     o: CloudinaryStorageOptions,
     private readonly client: CloudinaryClient = cloudinarySdk,
     private readonly fetchFn: typeof fetch = fetch,
   ) {
-    this.client.config({ cloud_name: o.cloudName, api_key: o.apiKey, api_secret: o.apiSecret, secure: true });
+    this.credentials = { cloud_name: o.cloudName, api_key: o.apiKey, api_secret: o.apiSecret, secure: true };
     this.maxImageBytes = o.maxImageBytes ?? DEFAULT_MAX_IMAGE_BYTES;
+  }
+
+  private errorDetails(error: unknown) {
+    const detail = describe(error);
+    const { api_key, api_secret } = this.credentials;
+    const message = detail.message.replaceAll(api_key, '[redacted]').replaceAll(api_secret, '[redacted]');
+    return { ...detail, message };
   }
 
   async put(key: string, data: Buffer, contentType: string): Promise<StoredAsset> {
@@ -128,9 +136,9 @@ export class CloudinaryStorage implements ObjectStorage {
     const a = this.locate(ref);
     let result: { result?: string };
     try {
-      result = await this.client.uploader.destroy(a.publicId, { resource_type: a.resourceType, type: a.deliveryType, invalidate: true });
+      result = await this.client.uploader.destroy(a.publicId, { ...this.credentials, resource_type: a.resourceType, type: a.deliveryType, invalidate: true });
     } catch (e) {
-      const d = describe(e);
+      const d = this.errorDetails(e);
       throw new StorageError(`Cloudinary delete failed for ${ref.storageKey}: ${d.message}`, d.httpCode);
     }
     if (result?.result !== 'ok' && result?.result !== 'not found') {
@@ -142,9 +150,9 @@ export class CloudinaryStorage implements ObjectStorage {
   async stat(ref: StorageRef): Promise<StoredAsset | null> {
     const a = this.locate(ref);
     try {
-      return this.toAsset(await this.client.api.resource(a.publicId, { resource_type: a.resourceType, type: a.deliveryType }));
+      return this.toAsset(await this.client.api.resource(a.publicId, { ...this.credentials, resource_type: a.resourceType, type: a.deliveryType }));
     } catch (e) {
-      const d = describe(e);
+      const d = this.errorDetails(e);
       if (d.httpCode === 404) return null;
       throw new StorageError(`Cloudinary lookup failed for ${ref.storageKey}: ${d.message}`, d.httpCode);
     }
@@ -157,13 +165,14 @@ export class CloudinaryStorage implements ObjectStorage {
       resource_type: a.resourceType,
       type: a.deliveryType as 'authenticated',
       expires_at: Math.floor(Date.now() / 1000) + ttlSec,
+      ...this.credentials,
     });
   }
 
   /** Health check (cached: the Admin API is rate limited). */
   async ping(): Promise<boolean> {
     if (this.pingCache && Date.now() - this.pingCache.at < PING_CACHE_MS) return this.pingCache.ok;
-    const ok = await this.client.api.ping().then((r: { status?: string }) => r?.status === 'ok').catch(() => false);
+    const ok = await this.client.api.ping({ ...this.credentials, timeout: 15000 }).then((r: { status?: string }) => r?.status === 'ok').catch(() => false);
     this.pingCache = { at: Date.now(), ok };
     return ok;
   }
@@ -172,6 +181,7 @@ export class CloudinaryStorage implements ObjectStorage {
     return new Promise((resolve, reject) => {
       const stream = this.client.uploader.upload_stream(
         {
+          ...this.credentials,
           public_id: publicIdFor(key, resourceType),
           resource_type: resourceType,
           type: DELIVERY_TYPE,
@@ -183,7 +193,7 @@ export class CloudinaryStorage implements ObjectStorage {
         },
         (err, res) => {
           if (err || !res) {
-            const d = describe(err ?? 'no response');
+            const d = this.errorDetails(err ?? 'no response');
             reject(new StorageError(`Cloudinary upload failed for ${key}: ${d.message}`, d.httpCode));
           } else resolve(this.toAsset(res));
         },

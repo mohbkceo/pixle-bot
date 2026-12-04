@@ -8,6 +8,11 @@ await build({
   entryPoints: {
     'api/index': 'src/api/index.ts',
     'api/create-admin': 'src/api/scripts/create-admin.ts',
+    'api/seed-concepts': 'src/api/scripts/seed-concepts.ts',
+    'api/migrate-settings': 'src/api/scripts/migrate-settings.ts',
+    'api/migrate-concepts': 'src/api/scripts/migrate-concepts.ts',
+    'api/evaluate-concepts': 'src/api/scripts/evaluate-concepts.ts',
+    'api/generate-concept-previews': 'src/api/scripts/generate-concept-previews.ts',
     'worker/index': 'src/worker/index.ts',
     'telegram/index': 'src/telegram/index.ts',
   },

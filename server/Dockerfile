@@ -20,6 +20,7 @@ RUN npm ci --workspace=server --omit=dev
 
 FROM node:22-bookworm-slim AS runtime
 ENV NODE_ENV=production
+RUN apt-get update && apt-get install -y --no-install-recommends fonts-noto-core && rm -rf /var/lib/apt/lists/*
 COPY --from=deps /app /app
 COPY --from=build /app/server/dist /app/server/dist
 WORKDIR /app/server

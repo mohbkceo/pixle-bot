@@ -9,22 +9,33 @@ import { createRuntime } from '../infra';
 async function main() {
   const rt = await createRuntime('telegram-polling');
   if (rt.config.NODE_ENV === 'production') throw new Error('Polling mode is for local development. Use the webhook in production.');
-  if (!rt.telegram || !rt.bot) throw new Error('TELEGRAM_BOT_TOKEN is required');
-  const me = await rt.telegram.getMe();
-  await rt.telegram.deleteWebhook();
-  await rt.telegram.setMyCommands(BOT_COMMANDS);
-  rt.log.info({ bot: me.username }, 'polling for updates (development mode)');
-
   let offset = 0;
+  let namespace: string | undefined;
+  let revision: number | undefined;
   let running = true;
   process.on('SIGINT', () => (running = false));
   process.on('SIGTERM', () => (running = false));
   while (running) {
     try {
-      const updates = await rt.telegram.getUpdates(offset, 25);
+      const telegram = await rt.integrations.telegram();
+      if (!telegram) {
+        await new Promise((resolve) => setTimeout(resolve, 3000));
+        continue;
+      }
+      if (telegram.revision !== revision) {
+        if (telegram.namespace !== namespace) offset = 0;
+        const me = await telegram.client.getMe();
+        await telegram.client.deleteWebhook();
+        await telegram.client.setMyCommands(BOT_COMMANDS);
+        rt.log.info({ bot: me.username }, 'polling for updates (development mode)');
+        namespace = telegram.namespace;
+        revision = telegram.revision;
+      }
+      const bot = rt.bot(telegram.client, telegram.namespace);
+      const updates = await telegram.client.getUpdates(offset, 25);
       for (const u of updates) {
         try {
-          await rt.bot.handleUpdate(u);
+          await bot.handleUpdate(u);
           offset = u.update_id + 1;
         } catch (e) {
           // Infrastructure failure: keep the offset so the update is fetched again.

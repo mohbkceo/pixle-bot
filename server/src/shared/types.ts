@@ -1,3 +1,5 @@
+import type { CommercialDesignBrief, ConceptMetadata, OutputMode, ReferenceRole } from './commercial';
+
 // Domain-level types shared by the backend and the admin web app.
 
 export const SESSION_STATUSES = [
@@ -91,11 +93,16 @@ export interface DimensionSource {
 export interface ResolvedRequirements {
   description: string;
   contentRequirements: string[];
-  visualReferences: Array<{ inputId: string; role: string; useAsReference: boolean }>;
+  visualReferences: Array<{ inputId: string; role: string; roles?: ReferenceRole[]; useAsReference: boolean }>;
   constraints: string[];
   warnings: string[];
   missingRequirements: string[];
   dimensions: NormalizedDimensions;
+  commercial?: CommercialDesignBrief;
+  outputMode?: OutputMode;
+  productDimensions?: NormalizedDimensions;
+  preserveComposition?: boolean;
+  revisionInstructions?: string;
 }
 
 export interface ConceptSnapshot {
@@ -105,12 +112,15 @@ export interface ConceptSnapshot {
   versionNumber: number;
   prompt: string;
   quality: QualitySettings;
+  metadata?: ConceptMetadata;
+  slug?: string;
 }
 
 export interface ModelSnapshot {
   providerId: string;
   providerType: string;
   model: string;
+  endpoint?: { baseUrl: string | null; organization: string | null };
 }
 
 export interface SizeAdjustment {

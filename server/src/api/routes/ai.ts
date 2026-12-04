@@ -3,6 +3,8 @@ import { z } from 'zod';
 import {
   AppError,
   engineSettingsSchema,
+  routingSettingsSchema,
+  DEFAULT_ROUTING,
   modelPricingSchema,
   modelRolesSchema,
   providerCreateSchema,
@@ -184,6 +186,21 @@ export function aiRouter(rt: Runtime): Router {
       ok(res, saved.pricing);
     }),
   );
+
+  r.get('/routing', h(async (_req, res) => ok(res, (await rt.store.getAiSettings()).routing ?? DEFAULT_ROUTING)));
+  r.put('/routing', h(async (req, res) => {
+    const routing = parse(routingSettingsSchema, req.body);
+    const current = (await rt.store.getAiSettings()).routing ?? DEFAULT_ROUTING;
+    if (routing.fallbackSlug !== current.fallbackSlug) {
+      const active = await rt.store.listActiveConceptsWithVersions();
+      if (!active.some(({ concept }) => concept.slug === routing.fallbackSlug && concept.metadata?.category === 'general' && concept.metadata.automatic)) {
+        throw new AppError('VALIDATION_ERROR', 'Choose an enabled, automatic general concept with a published version');
+      }
+    }
+    await rt.store.saveAiSettings({ routing });
+    await rt.store.audit({ actorId: req.admin!.id, action: 'ai.routing.update', targetType: 'ai_settings', targetId: null, details: { old: current, routing } }, now());
+    ok(res, routing);
+  }));
 
   // ---------------------------------------------------------------- generation engine
   r.get(

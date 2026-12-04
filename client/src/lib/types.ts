@@ -1,6 +1,8 @@
 import type {
   BotConfig,
   ConceptSnapshot,
+  ConceptMetadata,
+  ReferenceRole,
   EngineSettings,
   JobStatus,
   Limits,
@@ -8,6 +10,8 @@ import type {
   ModelRoles,
   ModelSnapshot,
   NormalizedDimensions,
+  OutputMode,
+  ServiceCategory,
   QualitySettings,
   ResolvedRequirements,
   SessionStatus,
@@ -28,9 +32,21 @@ export interface Concept {
   publishedVersionId: string | null;
   latestVersionNumber: number;
   quality: QualitySettings;
+  inheritGenerationDefaults?: boolean;
   generationCount: number;
+  slug?: string;
+  metadata?: ConceptMetadata;
+  preview?: ConceptMedia | null;
+  gallery?: ConceptMedia[];
   createdAt: string;
   updatedAt: string;
+}
+export interface ConceptMedia {
+  id: string;
+  role: ReferenceRole;
+  description: string;
+  enabled: boolean;
+  priority: number;
 }
 export interface ConceptListItem extends Concept {
   publishedVersion: { id: string; number: number; label: string } | null;
@@ -96,6 +112,7 @@ export interface EngineResponse {
 
 export interface JobError { code: string; message: string; retryable: boolean; billingUncertain: boolean; at: string }
 export interface GeneratedImage {
+  qualityWarnings?: string[];
   id: string;
   jobId: string;
   width: number;
@@ -159,6 +176,10 @@ export interface Job {
 export interface TelegramUser {
   id: string;
   telegramId: number;
+  limitOverride?: import('@nb/shared').LimitOverride;
+  registeredAt?: string;
+  dailyUsage?: number;
+  dailyLimit?: number;
   username: string | null;
   displayName: string;
   status: 'active' | 'pending' | 'blocked';
@@ -217,7 +238,7 @@ export interface GenerationDetail {
   session: Session;
   user: TelegramUser | null;
   inputs: SessionInput[];
-  batches: Array<{ id: string; kind: 'initial' | 'rerun'; createdAt: string; createdBy: string; jobCount: number; referenceCount: number; summarySentAt: string | null }>;
+  batches: Array<{ id: string; kind: 'initial' | 'rerun'; createdAt: string; createdBy: string; jobCount: number; referenceCount: number; summarySentAt: string | null; outputMode?: OutputMode; parentImageId?: string; routing?: { primaryService: ServiceCategory; classificationConfidence: number; fallbackUsed: boolean; selected: string[]; candidates: Array<{ conceptId: string; slug: string | null; score: number | null; exclusion?: string }> } }>;
   jobs: Job[];
   images: GeneratedImage[];
   usage: UsageEvent[];

@@ -1,4 +1,4 @@
-import { createContext, forwardRef, useCallback, useContext, useEffect, useId, useRef, useState, type ButtonHTMLAttributes, type InputHTMLAttributes, type ReactNode, type SelectHTMLAttributes, type TextareaHTMLAttributes } from 'react';
+import { cloneElement, isValidElement, createContext, forwardRef, useCallback, useContext, useEffect, useId, useRef, useState, type ButtonHTMLAttributes, type InputHTMLAttributes, type ReactNode, type SelectHTMLAttributes, type TextareaHTMLAttributes } from 'react';
 import { AlertTriangle, CheckCircle2, Circle, Clock, Loader2, X, XCircle } from 'lucide-react';
 
 export const cx = (...c: Array<string | false | null | undefined>) => c.filter(Boolean).join(' ');
@@ -66,12 +66,15 @@ export const Select = forwardRef<HTMLSelectElement, SelectHTMLAttributes<HTMLSel
 });
 
 export function Field({ label, hint, error, children, htmlFor }: { label: string; hint?: ReactNode; error?: string; children: ReactNode; htmlFor?: string }) {
+  const generated = useId();
+  const input = isValidElement<{ id?: string }>(children) && [Input, Textarea, Select].some((type) => children.type === type) ? children : null;
+  const target = htmlFor ?? input?.props.id ?? (input ? generated : undefined);
   return (
     <div className="space-y-1.5">
-      <label htmlFor={htmlFor} className="block text-[13px] font-medium text-ink">
+      <label htmlFor={target} className="block text-[13px] font-medium text-ink">
         {label}
       </label>
-      {children}
+      {input ? cloneElement(input, { id: target }) : children}
       {error ? <p className="text-[12.5px] text-bad-ink">{error}</p> : hint ? <p className="text-[12.5px] text-ink-3">{hint}</p> : null}
     </div>
   );

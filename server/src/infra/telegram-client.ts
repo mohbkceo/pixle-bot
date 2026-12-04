@@ -24,7 +24,7 @@ export class TelegramHttpClient implements TelegramApi {
   private readonly base: string;
   private readonly fileBase: string;
 
-  constructor(token: string, apiBase = 'https://api.telegram.org') {
+  constructor(private readonly token: string, apiBase = 'https://api.telegram.org') {
     this.base = `${apiBase.replace(/\/+$/, '')}/bot${token}`;
     this.fileBase = `${apiBase.replace(/\/+$/, '')}/file/bot${token}`;
   }
@@ -46,12 +46,12 @@ export class TelegramHttpClient implements TelegramApi {
     } catch {
       throw new TelegramApiError(res.status, `invalid response from ${method}`);
     }
-    if (!data.ok) throw new TelegramApiError(data.error_code ?? res.status, data.description ?? 'unknown error', data.parameters?.retry_after ?? null);
+    if (!data.ok) throw new TelegramApiError(data.error_code ?? res.status, data.description?.replaceAll(this.token, '[redacted]') ?? 'unknown error', data.parameters?.retry_after ?? null);
     return data.result as T;
   }
 
   private markup(buttons?: InlineButton[][]) {
-    return buttons ? { inline_keyboard: buttons.map((row) => row.map((b) => ({ text: b.text, callback_data: b.callbackData.slice(0, 64) }))) } : undefined;
+    return buttons ? { inline_keyboard: buttons.map((row) => row.map((b) => ({ text: b.text, ...(b.url ? { url: b.url } : { callback_data: b.callbackData.slice(0, 64) }) }))) } : undefined;
   }
 
   async sendMessage(chatId: number, text: string, opts?: { buttons?: InlineButton[][] }): Promise<TelegramSendResult> {
@@ -64,21 +64,22 @@ export class TelegramHttpClient implements TelegramApi {
     return { messageId: r.message_id };
   }
 
-  private async sendFile(method: 'sendPhoto' | 'sendDocument', field: 'photo' | 'document', chatId: number, data: Buffer, filename: string, caption: string): Promise<TelegramSendResult> {
+  private async sendFile(method: 'sendPhoto' | 'sendDocument', field: 'photo' | 'document', chatId: number, data: Buffer, filename: string, caption: string, options?: { buttons?: InlineButton[][] }): Promise<TelegramSendResult> {
     const form = new FormData();
     form.append('chat_id', String(chatId));
     form.append('caption', caption.slice(0, 1024));
+    if (options?.buttons) form.append('reply_markup', JSON.stringify(this.markup(options.buttons)));
     form.append(field, new Blob([new Uint8Array(data)], { type: 'image/png' }), filename);
     const r = await this.call<{ message_id: number }>(method, form, 120000);
     return { messageId: r.message_id };
   }
 
-  sendPhoto(chatId: number, photo: Buffer, filename: string, caption: string) {
-    return this.sendFile('sendPhoto', 'photo', chatId, photo, filename, caption);
+  sendPhoto(chatId: number, photo: Buffer, filename: string, caption: string, opts?: { buttons?: InlineButton[][] }) {
+    return this.sendFile('sendPhoto', 'photo', chatId, photo, filename, caption, opts);
   }
 
-  sendDocument(chatId: number, doc: Buffer, filename: string, caption: string) {
-    return this.sendFile('sendDocument', 'document', chatId, doc, filename, caption);
+  sendDocument(chatId: number, doc: Buffer, filename: string, caption: string, opts?: { buttons?: InlineButton[][] }) {
+    return this.sendFile('sendDocument', 'document', chatId, doc, filename, caption, opts);
   }
 
   async setReaction(chatId: number, messageId: number, emoji: string): Promise<void> {

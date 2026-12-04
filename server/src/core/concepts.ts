@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import {
   AppError,
   DEFAULT_QUALITY_SETTINGS,
@@ -6,7 +7,7 @@ import {
   type VersionCreateInput,
 } from '../shared';
 import type { Clock, Store } from './ports';
-import type { ConceptRec, ConceptVersionRec } from './records';
+import type { ConceptMedia, ConceptRec, ConceptVersionRec } from './records';
 
 /**
  * Concept & prompt-version lifecycle.
@@ -34,15 +35,19 @@ export class ConceptService {
     return v;
   }
 
-  async create(input: ConceptCreateInput, actorId: string | null): Promise<ConceptRec> {
+  async create(input: ConceptCreateInput, actorId: string | null, preset?: ConceptRec['preset']): Promise<ConceptRec> {
     const concept = await this.store.createConcept({
       name: input.name,
+      slug: input.slug ?? `concept-${randomUUID()}`,
+      metadata: input.metadata,
+      preset,
       description: input.description ?? '',
       enabled: false,
       archived: false,
       publishedVersionId: null,
       latestVersionNumber: 0,
       quality: input.quality ?? DEFAULT_QUALITY_SETTINGS,
+      inheritGenerationDefaults: !input.quality,
       generationCount: 0,
     });
     if (input.prompt) await this.createVersion(concept.id, { prompt: input.prompt, label: 'Initial version' }, actorId);
@@ -50,18 +55,38 @@ export class ConceptService {
     return (await this.store.getConcept(concept.id))!;
   }
 
-  async update(id: string, input: ConceptUpdateInput, actorId: string | null): Promise<ConceptRec> {
+  async update(id: string, input: ConceptUpdateInput, actorId: string | null, preset?: ConceptRec['preset']): Promise<ConceptRec> {
     const c = await this.mustConcept(id);
     if (c.archived) throw new AppError('CONFLICT', 'Archived concepts cannot be edited. Restore it first.');
-    const updated = await this.store.updateConcept(id, input);
+    const patch = { ...input, ...(input.quality && input.inheritGenerationDefaults === undefined ? { inheritGenerationDefaults: false } : {}), ...(preset ? { preset } : {}) };
+    const updated = await this.store.updateConcept(id, patch);
     await this.store.audit({ actorId, action: 'concept.update', targetType: 'concept', targetId: id, details: { fields: Object.keys(input) } }, this.clock.now());
     return updated!;
+  }
+
+  async setPreview(id: string, preview: ConceptMedia | null, actorId: string | null) {
+    return this.changeMedia(id, actorId, 'preview', () => ({ preview }));
+  }
+
+  async changeGallery(id: string, actorId: string | null, change: (entries: ConceptMedia[]) => ConceptMedia[]) {
+    return this.changeMedia(id, actorId, 'gallery', (concept) => ({ gallery: change(concept.gallery ?? []) }));
+  }
+
+  private async changeMedia(id: string, actorId: string | null, feature: 'gallery' | 'preview', change: (concept: ConceptRec) => Partial<ConceptRec>) {
+    return this.store.withUserQuota(`concept-media-${id}`, async () => {
+      const concept = await this.mustConcept(id);
+      if (concept.archived) throw new AppError('CONFLICT', 'Restore the concept before editing its media');
+      const updated = await this.store.updateConcept(id, change(concept));
+      await this.store.audit({ actorId, action: `concept.${feature}.update`, targetType: 'concept', targetId: id, details: {} }, this.clock.now());
+      return updated!;
+    });
   }
 
   async setEnabled(id: string, enabled: boolean, actorId: string | null): Promise<ConceptRec> {
     const c = await this.mustConcept(id);
     if (enabled) {
       if (c.archived) throw new AppError('CONFLICT', 'Archived concepts cannot be enabled');
+      if (c.preset && (await this.store.getAiSettings()).routing?.mode === 'legacy') throw new AppError('CONFLICT', 'PIXEL library presets require automatic or manual routing');
       if (!c.publishedVersionId) throw new AppError('CONCEPT_HAS_NO_PUBLISHED_VERSION', 'Publish a prompt version before enabling this concept');
     }
     const updated = await this.store.updateConcept(id, { enabled });
@@ -75,12 +100,15 @@ export class ConceptService {
     const source = versions.find((v) => v.id === c.publishedVersionId) ?? versions.sort((a, b) => b.number - a.number)[0];
     const copy = await this.store.createConcept({
       name: `${c.name} (copy)`.slice(0, 80),
+      slug: `concept-${randomUUID()}`,
+      metadata: c.metadata ? { ...c.metadata, automatic: false } : undefined,
       description: c.description,
       enabled: false,
       archived: false,
       publishedVersionId: null,
       latestVersionNumber: 0,
       quality: { ...c.quality },
+      inheritGenerationDefaults: c.inheritGenerationDefaults,
       generationCount: 0,
     });
     if (source) {

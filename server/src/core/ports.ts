@@ -1,4 +1,4 @@
-import type { JobStatus, ModelPricing, SessionStatus } from '../shared';
+import type { DesignLocale, ServiceCategory, JobStatus, ModelPricing, SessionStatus } from '../shared';
 import type {
   AiSettingsRec,
   AuditEntry,
@@ -28,15 +28,19 @@ type New<T> = Omit<T, 'id' | 'createdAt' | 'updatedAt'>;
 export interface Store {
   // --- Telegram users & updates
   upsertTelegramUser(profile: TelegramProfile, statusIfNew: TelegramUserStatus, now: Date): Promise<TelegramUserRec>;
+  findTelegramUser(telegramId: number): Promise<TelegramUserRec | null>;
+  activatePendingTelegramUser(id: string): Promise<TelegramUserRec | null>;
+  setAwaitingAuthorizationKey(id: string, value: boolean): Promise<void>;
+  redeemRegistration(hash: string, kind: 'token' | 'key', profile: TelegramProfile, now: Date): Promise<TelegramUserRec | null>;
   getTelegramUser(id: string): Promise<TelegramUserRec | null>;
   setTelegramUserStatus(id: string, status: TelegramUserStatus): Promise<TelegramUserRec | null>;
   /** ATOMIC. 'claimed' when this caller should process the update; 'duplicate' otherwise. Failed updates may be re-claimed. */
-  claimTelegramUpdate(updateId: number, payloadType: string, now: Date): Promise<'claimed' | 'duplicate'>;
-  completeTelegramUpdate(updateId: number, ok: boolean, error: string | null): Promise<void>;
+  claimTelegramUpdate(updateId: number | string, payloadType: string, now: Date): Promise<'claimed' | 'duplicate'>;
+  completeTelegramUpdate(updateId: number | string, ok: boolean, error: string | null): Promise<void>;
 
   // --- Sessions
   /** ATOMIC. Returns null if the user already has a COLLECTING session (unique constraint). */
-  createSession(data: { telegramUserId: string; chatId: number; now: Date }): Promise<SessionRec | null>;
+  createSession(data: { telegramUserId: string; chatId: number; now: Date; telegramNamespace?: string; requestedService?: ServiceCategory; requestedConceptId?: string; revisionOf?: string; variation?: boolean; locale?: DesignLocale }): Promise<SessionRec | null>;
   getSession(id: string): Promise<SessionRec | null>;
   findSessionByStatus(telegramUserId: string, statuses: readonly SessionStatus[]): Promise<SessionRec | null>;
   findLatestSession(telegramUserId: string): Promise<SessionRec | null>;
@@ -84,6 +88,12 @@ export interface Store {
   // --- Batches & jobs
   /** ATOMIC. Unique on dedupeKey; returns the existing batch when it already exists. */
   createBatchIfAbsent(rec: New<BatchRec>): Promise<{ batch: BatchRec; created: boolean }>;
+  getBatchByKey(key: string): Promise<BatchRec | null>;
+  markBatchInitialized(id: string, now: Date): Promise<void>;
+  listUninitializedBatches(telegramUserId?: string): Promise<BatchRec[]>;
+  countDesignRevisions(imageId: string): Promise<number>;
+  withUserQuota<T>(telegramUserId: string, work: () => Promise<T>): Promise<T>;
+  sumPendingEstimates(telegramUserId: string): Promise<number>;
   getBatch(id: string): Promise<BatchRec | null>;
   listBatches(sessionId: string): Promise<BatchRec[]>;
   /** ATOMIC. Sets the flag only if unset; true when this caller set it. */
@@ -183,12 +193,13 @@ export class TelegramApiError extends Error {
 export interface InlineButton {
   text: string;
   callbackData: string;
+  url?: string;
 }
 
 export interface TelegramApi {
   sendMessage(chatId: number, text: string, opts?: { buttons?: InlineButton[][] }): Promise<TelegramSendResult>;
-  sendPhoto(chatId: number, photo: Buffer, filename: string, caption: string): Promise<TelegramSendResult>;
-  sendDocument(chatId: number, doc: Buffer, filename: string, caption: string): Promise<TelegramSendResult>;
+  sendPhoto(chatId: number, photo: Buffer, filename: string, caption: string, opts?: { buttons?: InlineButton[][] }): Promise<TelegramSendResult>;
+  sendDocument(chatId: number, doc: Buffer, filename: string, caption: string, opts?: { buttons?: InlineButton[][] }): Promise<TelegramSendResult>;
   setReaction(chatId: number, messageId: number, emoji: string): Promise<void>;
   answerCallback(callbackQueryId: string, text?: string): Promise<void>;
   getFile(fileId: string): Promise<{ filePath: string; fileSize: number | null }>;

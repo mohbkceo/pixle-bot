@@ -1,14 +1,16 @@
 import { Router } from 'express';
 import mongoose from 'mongoose';
 import { z } from 'zod';
-import { AppError, botConfigSchema, limitsSchema, paginationSchema } from '../../shared';
+import { AppError, botConfigSchema, dailyLimit, limitsSchema, paginationSchema, userSettingsSchema } from '../../shared';
 import { BOT_COMMANDS, type SessionRec, type TelegramUserRec } from '../../core';
-import { GeneratedImage, norm, Session, TelegramUser, UsageEvent } from '../../database';
+import { GeneratedImage, norm, Session, TelegramUser, UsageEvent, UserRegistration } from '../../database';
 import type { Runtime } from '../../infra';
+import { escapeSearch } from './registrations';
 import { requireRole } from '../auth';
 import { h, ok, okPage, param, parse } from '../http';
 
 const oid = (s: string) => new mongoose.Types.ObjectId(s);
+const utcDay = () => { const day = new Date(); day.setUTCHours(0, 0, 0, 0); return day; };
 const COST = { $ifNull: ['$costActual', { $ifNull: ['$costEstimated', 0] }] };
 
 async function userStats(ids: mongoose.Types.ObjectId[]) {
@@ -23,7 +25,6 @@ async function userStats(ids: mongoose.Types.ObjectId[]) {
 
 export function botRouter(rt: Runtime): Router {
   const r = Router();
-  let meCache: { at: number; value: unknown } | null = null;
   const webhookUrl = () => (rt.config.PUBLIC_BASE_URL ? `${rt.config.PUBLIC_BASE_URL.replace(/\/+$/, '')}/api/v1/telegram/webhook` : null);
 
   r.get(
@@ -33,18 +34,18 @@ export function botRouter(rt: Runtime): Router {
       let me: unknown = null;
       let webhook: unknown = null;
       let error: string | null = null;
-      if (rt.telegram) {
+      const connection = await rt.integrations.telegram();
+      if (connection) {
         try {
-          if (!meCache || Date.now() - meCache.at > 60_000) meCache = { at: Date.now(), value: await rt.telegram.getMe() };
-          me = meCache.value;
-          webhook = await rt.telegram.getWebhookInfo();
+          me = await connection.client.getMe();
+          webhook = await connection.client.getWebhookInfo();
         } catch (e) {
           error = (e as Error).message.replace(/bot\d+:[\w-]+/g, 'bot[redacted]');
         }
       }
       const expected = webhookUrl();
       ok(res, {
-        configured: !!rt.telegram,
+        configured: !!connection,
         connected: !!me,
         error,
         me,
@@ -64,7 +65,7 @@ export function botRouter(rt: Runtime): Router {
     requireRole('admin'),
     h(async (req, res) => {
       const config = parse(botConfigSchema, req.body);
-      const saved = await rt.store.saveBotSettings({ config });
+      const saved = await rt.store.saveBotSettings({ config: { ...(await rt.store.getBotSettings()).config, ...config } });
       await rt.store.audit({ actorId: req.admin!.id, action: 'bot.config.update', targetType: 'bot_settings', targetId: null }, new Date());
       ok(res, saved.config);
     }),
@@ -74,29 +75,31 @@ export function botRouter(rt: Runtime): Router {
     '/webhook',
     requireRole('admin'),
     h(async (req, res) => {
-      if (!rt.telegram || !rt.config.TELEGRAM_WEBHOOK_SECRET) throw new AppError('PROVIDER_NOT_CONFIGURED', 'Set TELEGRAM_BOT_TOKEN and TELEGRAM_WEBHOOK_SECRET first');
+      const connection = await rt.integrations.telegram();
+      if (!connection?.secret) throw new AppError('PROVIDER_NOT_CONFIGURED', 'Set TELEGRAM_BOT_TOKEN and TELEGRAM_WEBHOOK_SECRET first');
       const url = webhookUrl();
       if (!url || !url.startsWith('https://')) throw new AppError('VALIDATION_ERROR', 'PUBLIC_BASE_URL must be an https URL reachable by Telegram');
-      await rt.telegram.setWebhook(url, rt.config.TELEGRAM_WEBHOOK_SECRET);
-      await rt.telegram.setMyCommands(BOT_COMMANDS);
+      await connection.client.setWebhook(url, connection?.secret);
+      await connection.client.setMyCommands(BOT_COMMANDS);
       await rt.store.audit({ actorId: req.admin!.id, action: 'bot.webhook.set', targetType: 'bot_settings', targetId: null, details: { url } }, new Date());
-      ok(res, { url, info: await rt.telegram.getWebhookInfo() });
+      ok(res, { url, info: await connection.client.getWebhookInfo() });
     }),
   );
 
   r.post(
     '/webhook/validate',
     h(async (_req, res) => {
+      const connection = await rt.integrations.telegram();
       const checks: Array<{ name: string; ok: boolean; detail: string }> = [];
       const expected = webhookUrl();
-      checks.push({ name: 'Bot token configured', ok: !!rt.telegram, detail: rt.telegram ? 'TELEGRAM_BOT_TOKEN is set' : 'TELEGRAM_BOT_TOKEN is missing' });
-      checks.push({ name: 'Webhook secret configured', ok: !!rt.config.TELEGRAM_WEBHOOK_SECRET, detail: rt.config.TELEGRAM_WEBHOOK_SECRET ? 'Set' : 'Missing' });
+      checks.push({ name: 'Bot token configured', ok: !!connection, detail: connection ? 'TELEGRAM_BOT_TOKEN is set' : 'TELEGRAM_BOT_TOKEN is missing' });
+      checks.push({ name: 'Webhook secret configured', ok: !!connection?.secret, detail: connection?.secret ? 'Set' : 'Missing' });
       checks.push({ name: 'Public HTTPS URL', ok: !!expected?.startsWith('https://'), detail: expected ?? 'PUBLIC_BASE_URL is not set' });
-      if (rt.telegram) {
+      if (connection) {
         try {
-          const me = await rt.telegram.getMe();
+          const me = await connection.client.getMe();
           checks.push({ name: 'Token valid', ok: true, detail: `@${me.username}` });
-          const info = await rt.telegram.getWebhookInfo();
+          const info = await connection.client.getWebhookInfo();
           checks.push({ name: 'Webhook registered', ok: info.url === expected, detail: info.url ? `Registered: ${info.url}` : 'No webhook registered (polling mode or not set up)' });
           checks.push({
             name: 'Recent webhook errors',
@@ -125,16 +128,37 @@ export function usersRouter(rt: Runtime): Router {
       const filter: Record<string, unknown> = {};
       if (q.status) filter.status = q.status;
       if (q.search) {
-        const rx = new RegExp(q.search.replace(/[^\w ]/g, ''), 'i');
-        filter.$or = [{ username: rx }, { displayName: rx }, ...(/^\d+$/.test(q.search) ? [{ telegramId: Number(q.search) }] : [])];
+        const rx = new RegExp(escapeSearch(q.search.replace(/^@/, '')), 'i');
+        filter.$or = [{ username: rx }, { displayName: rx }, { adminDisplayName: rx }, ...(/^\d+$/.test(q.search) ? [{ telegramId: Number(q.search) }] : [])];
       }
       const [docs, total] = await Promise.all([TelegramUser.find(filter).sort({ lastActivityAt: -1 }).skip((q.page - 1) * q.pageSize).limit(q.pageSize).lean(), TelegramUser.countDocuments(filter)]);
       const users = norm<TelegramUserRec[]>(docs);
       const stats = await userStats(users.map((u) => oid(u.id)));
-      okPage(res, users.map((u) => ({ ...u, stats: stats(u.id) })), q.page, q.pageSize, total);
+      const day = utcDay();
+      const { limits } = await rt.store.getBotSettings();
+      const rows = await Promise.all(users.map(async (u) => ({
+        ...u, displayName: u.adminDisplayName ?? u.displayName, stats: stats(u.id),
+        dailyUsage: await rt.store.countUserJobs(u.id, { createdSince: day }),
+        dailyLimit: dailyLimit(u.limitOverride, limits.dailyGenerationQuota),
+      })));
+      okPage(res, rows, q.page, q.pageSize, total);
     }),
   );
 
+  r.get('/summary', h(async (_req, res) => {
+    const [users, authorized, awaiting] = await Promise.all([
+      TelegramUser.countDocuments(), TelegramUser.countDocuments({ status: 'active' }), UserRegistration.countDocuments({ status: 'pending' }),
+    ]);
+    ok(res, { total: users + awaiting, authorized });
+  }));
+  r.patch('/:id', requireRole('admin'), h(async (req, res) => {
+    const id = param(req, 'id');
+    const { displayName, limitOverride } = parse(userSettingsSchema, req.body);
+    const user = await rt.store.withUserQuota(id, () => TelegramUser.findByIdAndUpdate(id, { $set: { adminDisplayName: displayName, limitOverride } }));
+    if (!user) throw new AppError('NOT_FOUND', 'User not found');
+    await rt.store.audit({ actorId: req.admin!.id, action: 'user.edit', targetType: 'telegram_user', targetId: id }, new Date());
+    ok(res, { saved: true });
+  }));
   r.get(
     '/:id',
     h(async (req, res) => {
@@ -142,8 +166,15 @@ export function usersRouter(rt: Runtime): Router {
       const user = await rt.store.getTelegramUser(id);
       if (!user) throw new AppError('NOT_FOUND', 'User not found');
       const stats = await userStats([oid(id)]);
-      const sessions = norm<SessionRec[]>(await Session.find({ telegramUserId: id }).sort({ createdAt: -1 }).limit(25).select('-analysis').lean());
-      ok(res, { user, stats: stats(id), sessions });
+      const sessions = norm<SessionRec[]>(await Session.find({ telegramUserId: id, status: { $nin: ['COLLECTING', 'CANCELLED'] } }).sort({ createdAt: -1 }).limit(25).select('-analysis').lean());
+      const { limits } = await rt.store.getBotSettings();
+      const day = utcDay();
+      const [dailyUsage, todayImages] = await Promise.all([
+        rt.store.countUserJobs(id, { createdSince: day }),
+        GeneratedImage.countDocuments({ telegramUserId: id, isTest: false, createdAt: { $gte: day } }),
+      ]);
+      const quota = dailyLimit(user.limitOverride, limits.dailyGenerationQuota);
+      ok(res, { user: { ...user, displayName: user.adminDisplayName ?? user.displayName }, stats: { ...stats(id), dailyUsage, todayImages, remaining: quota ? Math.max(0, quota - dailyUsage) : null }, sessions });
     }),
   );
 
@@ -153,7 +184,7 @@ export function usersRouter(rt: Runtime): Router {
     h(async (req, res) => {
       const id = param(req, 'id');
       const { status } = parse(z.object({ status: z.enum(['active', 'blocked']) }), req.body);
-      const user = await rt.store.setTelegramUserStatus(id, status);
+      const user = await rt.store.withUserQuota(id, () => rt.store.setTelegramUserStatus(id, status));
       if (!user) throw new AppError('NOT_FOUND', 'User not found');
       await rt.store.audit({ actorId: req.admin!.id, action: status === 'blocked' ? 'user.block' : 'user.enable', targetType: 'telegram_user', targetId: id }, new Date());
       ok(res, user);

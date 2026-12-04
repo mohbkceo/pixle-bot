@@ -1,4 +1,6 @@
+import { onboardingSchema } from './settings';
 import { z } from 'zod';
+import { commercialBriefSchema, conceptMetadataSchema, OUTPUT_MODES, REFERENCE_ROLES, SERVICE_IDS, slugSchema } from './commercial';
 
 const trimmed = (min: number, max: number) => z.string().trim().min(min).max(max);
 
@@ -25,6 +27,8 @@ export const conceptCreateSchema = z.object({
   description: z.string().trim().max(300).default(''),
   prompt: z.string().trim().max(20000).optional(),
   quality: qualitySettingsSchema.optional(),
+  slug: slugSchema.optional(),
+  metadata: conceptMetadataSchema.optional(),
 });
 
 export const conceptUpdateSchema = z
@@ -32,6 +36,8 @@ export const conceptUpdateSchema = z
     name: trimmed(1, 80).optional(),
     description: z.string().trim().max(300).optional(),
     quality: qualitySettingsSchema.optional(),
+    inheritGenerationDefaults: z.boolean().optional(),
+    metadata: conceptMetadataSchema.optional(),
   })
   .refine((v) => Object.keys(v).length > 0, 'Nothing to update');
 
@@ -107,8 +113,8 @@ export const limitsSchema = z.object({
   dailyCostBudgetUsd: z.number().min(0).max(100000).nullable(),
 });
 
-export const botConfigSchema = z.object({
-  newUserPolicy: z.enum(['auto_approve', 'require_approval']),
+export const botConfigSchema = onboardingSchema.extend({
+  newUserPolicy: z.enum(['auto_approve', 'require_approval', 'invitation_only']),
   missingDimensionsPolicy: z.enum(['default', 'ask']),
   defaultAspectRatio: z.string().regex(/^\d{1,2}:\d{1,2}$/, 'Use a ratio like 1:1'),
   welcomeMessage: z.string().trim().max(1000).nullable(),
@@ -134,22 +140,40 @@ export const analysisOutputSchema = z.object({
   description: z.string().max(8000),
   contentRequirements: z.array(z.string().max(1000)).max(50),
   visualReferences: z
-    .array(z.object({ inputId: z.string().max(64), role: z.string().max(300), useAsReference: z.boolean() }))
+    .array(z.object({ inputId: z.string().max(64), role: z.string().max(300), roles: z.array(z.enum(REFERENCE_ROLES)).min(1).max(9).optional(), useAsReference: z.boolean() }))
     .max(20),
   constraints: z.array(z.string().max(1000)).max(50),
   dimensionPhrases: z.array(z.string().max(200)).max(20),
   contradictions: z.array(z.string().max(500)).max(20),
   missingRequirements: z.array(z.string().max(500)).max(20),
   warnings: z.array(z.string().max(500)).max(20),
+  commercial: commercialBriefSchema.optional(),
 });
 export type AnalysisOutput = z.infer<typeof analysisOutputSchema>;
+
+const nullableText = { type: ['string', 'null'] };
+const textList = { type: 'array', items: { type: 'string' } };
+const stringEnum = (values: readonly string[]) => ({ type: 'string', enum: values });
+const commercialProperties = {
+  businessName: nullableText, businessActivity: nullableText, preferredStyle: nullableText, installationEnvironment: nullableText,
+  requestedServices: { type: 'array', items: stringEnum(SERVICE_IDS) },
+  primaryService: { type: ['string', 'null'], enum: [...SERVICE_IDS, null] },
+  preferredMaterials: textList, preferredColors: textList,
+  exactTexts: { type: 'array', items: {
+    type: 'object', additionalProperties: false, required: ['value', 'language', 'role'],
+    properties: { value: { type: 'string' }, language: stringEnum(['ar', 'fr', 'en', 'other']), role: stringEnum(['brand', 'headline', 'slogan', 'contact', 'service', 'other']) },
+  } },
+  outputMode: stringEnum([...OUTPUT_MODES, 'auto']), brandAssets: textList, explicitRequirements: textList,
+  inferredPreferences: textList, missingEssentialInformation: textList, classificationConfidence: { type: 'number' },
+};
 
 /** JSON schema equivalent of analysisOutputSchema for provider-side structured output. */
 export const analysisOutputJsonSchema = {
   type: 'object',
   additionalProperties: false,
-  required: ['description', 'contentRequirements', 'visualReferences', 'constraints', 'dimensionPhrases', 'contradictions', 'missingRequirements', 'warnings'],
+  required: ['description', 'contentRequirements', 'visualReferences', 'constraints', 'dimensionPhrases', 'contradictions', 'missingRequirements', 'warnings', 'commercial'],
   properties: {
+    commercial: { type: 'object', additionalProperties: false, required: Object.keys(commercialProperties), properties: commercialProperties },
     description: { type: 'string', description: 'One consolidated description of the image the user wants.' },
     contentRequirements: { type: 'array', items: { type: 'string' }, description: 'Concrete things that must appear (text, products, people, colours).' },
     visualReferences: {
@@ -157,10 +181,11 @@ export const analysisOutputJsonSchema = {
       items: {
         type: 'object',
         additionalProperties: false,
-        required: ['inputId', 'role', 'useAsReference'],
+        required: ['inputId', 'role', 'roles', 'useAsReference'],
         properties: {
           inputId: { type: 'string', description: 'The id of the image input as given in the material.' },
           role: { type: 'string', description: 'What this image is (product photo, style example, logo, ...).' },
+          roles: { type: 'array', items: stringEnum(REFERENCE_ROLES) },
           useAsReference: { type: 'boolean', description: 'Whether it should be passed to the image model as a reference.' },
         },
       },
@@ -197,7 +222,7 @@ export const DEFAULT_LIMITS: Limits = {
   maxAttachmentBytes: 10 * 1024 * 1024,
   maxActiveSessionsPerUser: 1,
   maxPendingGenerationsPerUser: 20,
-  dailyGenerationQuota: 50,
+  dailyGenerationQuota: 30,
   dailyCostBudgetUsd: null,
 };
 

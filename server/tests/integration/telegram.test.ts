@@ -104,7 +104,7 @@ test('user access: blocked users and approval policy', async () => {
   assert.equal(h.store.sessions.size, 0);
   await h.store.setTelegramUserStatus(userOf(h).id, 'active');
   await h.text(U, '/new');
-  assert.match(last(h), /New request started/);
+  assert.match(last(h), /Describe what you want/);
   await h.store.setTelegramUserStatus(userOf(h).id, 'blocked');
   await h.text(U, 'hello');
   assert.match(last(h), /blocked/);
@@ -126,10 +126,12 @@ test('daily quota and active-session limits', async () => {
   await h.drain();
   await h.text(U, '/new');
   await h.text(U, 'y');
-  await h.text(U, '/done'); // 2 used + 2 more > 3
+  await h.text(U, '/done'); // 2 used + 2 more > 3, once routing completes
+  await h.drain();
   assert.match(last(h), /limit of 3 images/);
   const s = (await h.store.findLatestSession(userOf(h).id))!;
-  assert.equal(s.status, 'COLLECTING', 'session stays open when a limit blocks /done');
+  assert.equal(s.status, 'FAILED', 'session reports the quota failure after routing');
+  assert.equal((await h.store.listJobs({ sessionId: s.id })).length, 0);
 });
 
 test('/status reports real job counts and /history re-sends stored images without regenerating', async () => {

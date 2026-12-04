@@ -6,6 +6,7 @@ import type { QualitySettings } from '@nb/shared';
 import { api, errorText } from '../lib/api';
 import { dateTime, duration, money, relative } from '../lib/format';
 import { diffLines } from '../lib/diff';
+import { ConceptCommercialSettings, ConceptReferences } from './ConceptCommercialPanels';
 import type { ConceptDetail, ConceptVersion, ImageCaps, Job, ModelsResponse } from '../lib/types';
 import { Badge, Button, Card, ConfirmDialog, Dialog, ErrorState, Field, Input, Notice, Segmented, Select, Spinner, StatusBadge, Switch, Textarea, cx, useToast } from '../components/ui';
 
@@ -78,7 +79,7 @@ export function ConceptEditorPage({ canEdit }: { canEdit: boolean }) {
           {!concept.archived && (
             <label className="mr-2 flex items-center gap-2 text-[13px] font-medium" title={!canEnable ? 'Publish a version first' : undefined}>
               <Switch checked={concept.enabled} disabled={!canEdit || (!concept.enabled && !canEnable) || act.isPending} onChange={(v) => run(`/concepts/${id}/${v ? 'enable' : 'disable'}`, v ? 'Concept enabled' : 'Concept disabled')} label="Enabled" />
-              {concept.enabled ? 'Generating for new sessions' : 'Not generating'}
+              {concept.enabled ? 'Available for routing' : 'Disabled'}
             </label>
           )}
           {canEdit && (
@@ -103,6 +104,7 @@ export function ConceptEditorPage({ canEdit }: { canEdit: boolean }) {
 
       <div className="grid gap-5 xl:grid-cols-[minmax(0,1fr)_340px]">
         <div className="min-w-0 space-y-5">
+          <ConceptCommercialSettings key={concept.id} concept={concept} canEdit={canEdit && !concept.archived} refresh={refresh} />
           {selected ? (
             <PromptEditor key={selected.id} conceptId={id} version={selected} published={publishedVersion} canEdit={canEdit && !concept.archived} onChanged={refresh} onSelect={select} onPublish={(v) => setConfirm({ publish: v })} />
           ) : (
@@ -114,8 +116,9 @@ export function ConceptEditorPage({ canEdit }: { canEdit: boolean }) {
               </div>
             </Card>
           )}
+          <ConceptReferences concept={concept} canEdit={canEdit && !concept.archived} refresh={refresh} />
           <div ref={testRef}>
-            <TestPanel conceptId={id} versions={q.data.versions} defaultVersionId={selected?.id ?? null} canEdit={canEdit} />
+            <TestPanel conceptId={id} versions={q.data.versions} defaultVersionId={selected?.id ?? null} canEdit={canEdit && !concept.archived} />
           </div>
         </div>
 
@@ -165,7 +168,7 @@ export function ConceptEditorPage({ canEdit }: { canEdit: boolean }) {
             )}
           </Card>
 
-          <QualityCard conceptId={id} quality={concept.quality} caps={models.data?.imageCapabilities ?? null} canEdit={canEdit && !concept.archived} onSaved={refresh} />
+          <QualityCard conceptId={id} quality={concept.quality} inherited={concept.inheritGenerationDefaults === true} caps={models.data?.imageCapabilities ?? null} canEdit={canEdit && !concept.archived} onSaved={refresh} />
         </div>
       </div>
 
@@ -377,26 +380,29 @@ function DetailsDialog({ id, name, description, onClose, onSaved }: { id: string
 
 // ------------------------------------------------------------------ quality
 
-function QualityCard({ conceptId, quality, caps, canEdit, onSaved }: { conceptId: string; quality: QualitySettings; caps: ImageCaps | null; canEdit: boolean; onSaved: () => void }) {
+function QualityCard({ conceptId, quality, inherited, caps, canEdit, onSaved }: { conceptId: string; quality: QualitySettings; inherited: boolean; caps: ImageCaps | null; canEdit: boolean; onSaved: () => void }) {
   const toast = useToast();
   const [q, setQ] = useState(quality);
-  useEffect(() => setQ(quality), [quality]);
-  const dirty = JSON.stringify(q) !== JSON.stringify(quality);
+  const [inherit, setInherit] = useState(inherited);
+  useEffect(() => { setQ(quality); setInherit(inherited); }, [quality, inherited]);
+  const dirty = inherit !== inherited || JSON.stringify(q) !== JSON.stringify(quality);
   const m = useMutation({
-    mutationFn: () => api.patch(`/concepts/${conceptId}`, { quality: q }),
+    mutationFn: () => api.patch(`/concepts/${conceptId}`, { quality: q, inheritGenerationDefaults: inherit }),
     onSuccess: () => { toast('good', 'Quality settings saved (applies to new jobs)'); onSaved(); },
     onError: (e) => toast('bad', errorText(e)),
   });
   const fidelityNote = !caps
-    ? 'Select an image model in AI Control to see how this is applied.'
+    ? 'Select an image model in Settings to see how this is applied.'
     : !caps.referenceImages.supported
       ? 'The current image model does not accept reference images; fidelity has no effect.'
       : caps.inputFidelity.supported
         ? `Sent as input_fidelity=${q.referenceFidelity === 'low' ? 'low' : 'high'}, plus matching prompt wording. Not a guaranteed numeric effect.`
         : 'Applied through prompt wording only — the current model has no native fidelity control.';
   return (
-    <Card title="Quality settings" description="At most three settings. Size always comes from the user." actions={canEdit && <Button size="sm" variant="primary" disabled={!dirty} loading={m.isPending} onClick={() => m.mutate()}>Save</Button>}>
+    <Card title="Quality settings" description="Choose whether this concept inherits image quality and reference accuracy." actions={canEdit && <Button size="sm" variant="primary" disabled={!dirty} loading={m.isPending} onClick={() => m.mutate()}>Save</Button>}>
       <div className="space-y-5">
+        <label className="flex items-center gap-2 text-sm"><input type="checkbox" disabled={!canEdit} checked={inherit} onChange={(event) => setInherit(event.target.checked)} /> Use global generation defaults</label>
+        {!inherit && <>
         <div className="space-y-1.5">
           <p className="text-[13px] font-medium">Quality preset</p>
           <Segmented label="Quality preset" value={q.qualityPreset} onChange={(v) => canEdit && setQ({ ...q, qualityPreset: v })} options={[{ value: 'standard', label: 'Standard' }, { value: 'high', label: 'High' }]} />
@@ -407,6 +413,7 @@ function QualityCard({ conceptId, quality, caps, canEdit, onSaved }: { conceptId
           <Segmented label="Reference fidelity" value={q.referenceFidelity} onChange={(v) => canEdit && setQ({ ...q, referenceFidelity: v })} options={[{ value: 'low', label: 'Low' }, { value: 'medium', label: 'Medium' }, { value: 'high', label: 'High' }]} />
           <p className="text-[12.5px] text-ink-3">{fidelityNote}</p>
         </div>
+        </>}
         <div className="space-y-1.5">
           <div className="flex items-center justify-between">
             <p className="text-[13px] font-medium">Upscaling</p>
@@ -431,6 +438,10 @@ function TestPanel({ conceptId, versions, defaultVersionId, canEdit }: { concept
   useEffect(() => { if (defaultVersionId) setVersionId(defaultVersionId); }, [defaultVersionId]);
   const usable = versions.filter((v) => v.status !== 'archived').sort((a, b) => b.number - a.number);
 
+  const routingTest = useMutation({
+    mutationFn: () => api.post<{ primaryService: string; outputMode: string | null; selected: string[]; conceptDiagnostic?: { exclusion?: string; score: number | null } }>(`/concepts/${conceptId}/route-test`, { sampleText: text }),
+    onError: (error) => toast('bad', errorText(error)),
+  });
   const start = useMutation({
     mutationFn: () => {
       const fd = new FormData();
@@ -481,7 +492,14 @@ function TestPanel({ conceptId, versions, defaultVersionId, canEdit }: { concept
               )}
             </div>
           </div>
-          {canEdit && <Button variant="primary" icon={<FlaskConical className="size-4" />} disabled={!versionId || !text.trim() || running} loading={start.isPending || running} onClick={() => start.mutate()}>{running ? 'Generating…' : 'Run test'}</Button>}
+          {canEdit && <div className="flex flex-wrap gap-2">
+            <Button variant="primary" icon={<FlaskConical className="size-4" />} disabled={!versionId || !text.trim() || running} loading={start.isPending || running} onClick={() => start.mutate()}>{running ? 'Generating…' : 'Run test'}</Button>
+            <Button disabled={!text.trim()} loading={routingTest.isPending} onClick={() => routingTest.mutate()}>Test routing</Button>
+          </div>}
+          {routingTest.data && <Notice tone="neutral" title={routingTest.data.selected.includes(conceptId) ? 'Selected for this request' : 'Outside the selected proposals'}>
+            {routingTest.data.primaryService.replaceAll('_', ' ')} · {routingTest.data.outputMode?.replaceAll('_', ' ') ?? 'legacy output'}
+            {routingTest.data.conceptDiagnostic?.exclusion ? ` · ${routingTest.data.conceptDiagnostic.exclusion.replaceAll('_', ' ')}` : routingTest.data.conceptDiagnostic?.score != null ? ` · score ${routingTest.data.conceptDiagnostic.score}` : ''}
+          </Notice>}
         </div>
         <div className="min-h-[220px] rounded-xl bg-sunken p-3">
           {!jobId ? (

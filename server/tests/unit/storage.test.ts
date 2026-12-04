@@ -178,7 +178,7 @@ test('delete uses the stored resource type, is idempotent, and surfaces real fai
   await s.delete({ storageKey: 'inputs/s1/7-abcd.ogg', asset });
   const d = ok.calls.find((c) => c.method === 'destroy')!;
   assert.equal(d.publicId, 'inputs/s1/7-abcd');
-  assert.deepEqual(d.options, { resource_type: 'video', type: 'authenticated', invalidate: true });
+  assert.deepEqual(d.options, { cloud_name: OPTS.cloudName, api_key: OPTS.apiKey, api_secret: OPTS.apiSecret, secure: true, resource_type: 'video', type: 'authenticated', invalidate: true });
 
   await new CloudinaryStorage(OPTS, fakeClient({ destroyResult: 'not found' }).client).delete({ storageKey: 'gone.png' });
   await assert.rejects(new CloudinaryStorage(OPTS, fakeClient({ destroyError: { error: { message: 'boom', http_code: 500 } } }).client).delete({ storageKey: 'x.png' }), /Cloudinary delete failed for x.png: boom/);
@@ -198,9 +198,9 @@ test('asset information lookup and cached health check', async () => {
   assert.equal(await new CloudinaryStorage(OPTS, fakeClient({ pingStatus: 'error' }).client).ping(), false);
 });
 
-test('configuration: Cloudinary credentials are required; removed variables are gone', () => {
+test('configuration: Cloudinary bootstrap credentials are optional', () => {
   const base = { NODE_ENV: 'test', CREDENTIALS_ENCRYPTION_KEY: Buffer.alloc(32, 7).toString('base64') } as NodeJS.ProcessEnv;
-  assert.throws(() => loadConfig({ ...base }), (e: unknown) => /CLOUDINARY_CLOUD_NAME/.test(String(e)) && /CLOUDINARY_API_KEY/.test(String(e)) && /CLOUDINARY_API_SECRET/.test(String(e)));
+  assert.equal(loadConfig({ ...base }).CLOUDINARY_CLOUD_NAME, undefined);
   const cfg = loadConfig({ ...base, CLOUDINARY_CLOUD_NAME: 'c', CLOUDINARY_API_KEY: 'k', CLOUDINARY_API_SECRET: 's', ALLOW_MOCK_PROVIDER: 'true', WEB_DIST_DIR: '/x', S3_BUCKET: 'b' });
   assert.equal(cfg.CLOUDINARY_CLOUD_NAME, 'c');
   for (const removed of ['ALLOW_MOCK_PROVIDER', 'WEB_DIST_DIR', 'S3_BUCKET', 'S3_ENDPOINT']) assert.ok(!(removed in cfg), `${removed} is not part of the configuration`);

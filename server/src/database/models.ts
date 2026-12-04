@@ -44,6 +44,10 @@ AuditLogSchema.index({ createdAt: -1 });
 // ---------------------------------------------------------------- telegram
 const TelegramUserSchema = new Schema(
   {
+    adminDisplayName: String,
+    limitOverride: Schema.Types.Mixed,
+    registeredAt: Date,
+    awaitingAuthorizationKey: Boolean,
     telegramId: { type: Number, required: true, unique: true },
     chatId: { type: Number, required: true },
     username: { type: String, default: null },
@@ -59,7 +63,7 @@ TelegramUserSchema.index({ username: 1 });
 
 const TelegramUpdateSchema = new Schema(
   {
-    updateId: { type: Number, required: true, unique: true },
+    updateId: { type: Schema.Types.Mixed, required: true, unique: true },
     type: { type: String, required: true },
     status: { type: String, enum: ['PROCESSING', 'PROCESSED', 'FAILED'], required: true },
     error: { type: String, default: null },
@@ -74,7 +78,13 @@ const SessionSchema = new Schema(
     telegramUserId: { type: Types.ObjectId, ref: 'TelegramUser', required: true },
     chatId: { type: Number, required: true },
     status: { type: String, enum: SESSION_STATUSES, required: true },
+    telegramNamespace: String,
     inputCount: { type: Number, default: 0 },
+    requestedService: String,
+    requestedConceptId: String,
+    revisionOf: String,
+    variation: Boolean,
+    locale: String,
     finalInputCount: { type: Number, default: null },
     analysisAttempt: { type: Number, default: 1 },
     analysisLeaseUntil: { type: Date, default: null },
@@ -166,11 +176,19 @@ const ImageConceptSchema = new Schema(
     publishedVersionId: { type: Types.ObjectId, ref: 'ConceptVersion', default: null },
     latestVersionNumber: { type: Number, default: 0 },
     quality: { type: QualitySchema, required: true },
+    inheritGenerationDefaults: Boolean,
     generationCount: { type: Number, default: 0 },
+    slug: { type: String },
+    metadata: { type: Schema.Types.Mixed },
+    preset: { type: Schema.Types.Mixed },
+    preview: { type: Schema.Types.Mixed },
+    gallery: { type: [Schema.Types.Mixed], default: undefined },
   },
   opts,
 );
 ImageConceptSchema.index({ enabled: 1, archived: 1 });
+ImageConceptSchema.index({ slug: 1 }, { unique: true, sparse: true });
+ImageConceptSchema.index({ 'metadata.category': 1, enabled: 1 });
 
 const ConceptVersionSchema = new Schema(
   {
@@ -198,11 +216,13 @@ const ConceptSnapshotSchema = new Schema(
     versionNumber: { type: Number, required: true },
     prompt: { type: String, required: true },
     quality: { type: QualitySchema, required: true },
+    metadata: { type: Schema.Types.Mixed },
+    slug: String,
   },
   { _id: false },
 );
-const ModelSnapshotSchema = new Schema({ providerId: String, providerType: String, model: String }, { _id: false });
-const ReferenceKeySchema = new Schema({ inputId: String, storageKey: String, asset: { type: StoredAssetSchema, default: null }, role: String }, { _id: false });
+const ModelSnapshotSchema = new Schema({ providerId: String, providerType: String, model: String, endpoint: { type: Schema.Types.Mixed } }, { _id: false });
+const ReferenceKeySchema = new Schema({ inputId: String, storageKey: String, asset: { type: StoredAssetSchema, default: null }, role: String, roles: { type: [String], default: undefined }, source: String }, { _id: false });
 
 const GenerationBatchSchema = new Schema(
   {
@@ -212,6 +232,11 @@ const GenerationBatchSchema = new Schema(
     requirements: { type: Schema.Types.Mixed, required: true },
     referenceKeys: { type: [ReferenceKeySchema], default: [] },
     jobCount: { type: Number, required: true },
+    plan: { type: Schema.Types.Mixed },
+    parentImageId: { type: String },
+    telegramUserId: { type: String },
+    reservedEstimateUsd: Number,
+    jobsInitializedAt: Date,
     createdBy: { type: String, required: true },
     ackSentAt: { type: Date, default: null },
     summarySentAt: { type: Date, default: null },
@@ -230,6 +255,8 @@ const GenerationJobSchema = new Schema(
     status: { type: String, enum: JOB_STATUSES, required: true },
     attempts: { type: Number, default: 0 },
     maxAttempts: { type: Number, required: true },
+    estimatedCostUsd: Number,
+    providerStarted: Boolean,
     manualRetries: { type: Number, default: 0 },
     leaseExpiresAt: { type: Date, default: null },
     finalPrompt: { type: String, default: null },
@@ -272,6 +299,7 @@ const GeneratedImageSchema = new Schema(
     bytes: { type: Number, required: true },
     dimensions: { type: Schema.Types.Mixed, required: true },
     adjustment: { type: Schema.Types.Mixed, required: true },
+    qualityWarnings: { type: [String], default: undefined },
     upscaled: { type: Schema.Types.Mixed, default: null },
     effectiveDpi: { type: Number, default: null },
     isTest: { type: Boolean, default: false },
@@ -308,6 +336,9 @@ const AiSettingsSchema = new Schema(
   {
     key: { type: String, required: true, unique: true, default: 'global' },
     roles: { type: Schema.Types.Mixed, required: true },
+    primaryOpenAiProviderId: String,
+    openAiRevision: Number,
+    routing: { type: Schema.Types.Mixed },
     engine: { type: Schema.Types.Mixed, required: true },
     // Stored as an array because model names contain dots.
     pricing: { type: [new Schema({ model: String, pricing: Schema.Types.Mixed }, { _id: false })], default: [] },
@@ -354,6 +385,7 @@ const BotSettingsSchema = new Schema(
     key: { type: String, required: true, unique: true, default: 'global' },
     config: { type: Schema.Types.Mixed, required: true },
     limits: { type: Schema.Types.Mixed, required: true },
+    generation: Schema.Types.Mixed,
     lastUpdateAt: { type: Date, default: null },
     recentDeliveryFailures: { type: [Schema.Types.Mixed], default: [] },
   },
@@ -363,6 +395,12 @@ const BotSettingsSchema = new Schema(
 function model<T extends Schema>(name: string, schema: T): mongoose.Model<InferSchemaType<T>> {
   return (mongoose.models[name] as mongoose.Model<InferSchemaType<T>> | undefined) ?? (mongoose.model(name, schema) as mongoose.Model<InferSchemaType<T>>);
 }
+
+GenerationBatchSchema.index({ telegramUserId: 1, jobsInitializedAt: 1 });
+GenerationBatchSchema.index({ parentImageId: 1 }, { sparse: true });
+const generationQuotaLockSchema = new Schema({ user: { type: String, required: true, unique: true }, token: String, expiresAt: Date });
+generationQuotaLockSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
+export const GenerationQuotaLock = model('GenerationQuotaLock', generationQuotaLockSchema);
 
 export const AdminUser = model('AdminUser', AdminUserSchema);
 export const AdminSession = model('AdminSession', AdminSessionSchema);
@@ -381,7 +419,31 @@ export const AiSettings = model('AiSettings', AiSettingsSchema);
 export const UsageEvent = model('UsageEvent', UsageEventSchema);
 export const BotSettings = model('BotSettings', BotSettingsSchema);
 
+const registrationSchema = new Schema({
+  displayName: { type: String, required: true },
+  limitOverride: { type: Schema.Types.Mixed, required: true },
+  tokenHash: { type: String, required: true, unique: true, select: false },
+  keyHash: { type: String, required: true, unique: true, select: false },
+  tokenEnc: { type: String, required: true, select: false },
+  status: { type: String, enum: ['pending', 'redeemed', 'cancelled'], default: 'pending' },
+  expiresAt: { type: Date, required: true },
+  telegramUserId: Schema.Types.ObjectId,
+  redeemedAt: Date,
+}, opts);
+registrationSchema.index({ status: 1, expiresAt: 1 });
+export const UserRegistration = model('UserRegistration', registrationSchema);
+
+const integrationSchema = new Schema({
+  service: { type: String, enum: ['telegram', 'cloudinary'], required: true, unique: true },
+  revision: { type: Number, required: true },
+  encrypted: { type: String, required: true, select: false },
+}, opts);
+export const IntegrationSetting = model('IntegrationSetting', integrationSchema);
+
 export const ALL_MODELS = [
+  IntegrationSetting,
+  UserRegistration,
+  GenerationQuotaLock,
   AdminUser, AdminSession, AuditLog, TelegramUser, TelegramUpdate, Session, SessionInput, ImageConcept, ConceptVersion,
   GenerationBatch, GenerationJob, GeneratedImage, AIProviderConfig, AiSettings, UsageEvent, BotSettings,
 ];

@@ -8,12 +8,11 @@ import { Layout } from './components/Layout';
 import { Spinner, ToastProvider } from './components/ui';
 import { LoginPage } from './pages/Login';
 import { UsagePage } from './pages/UsagePage';
-import { AiControlPage } from './pages/AiControlPage';
+import { LegacySettings, SettingsPage } from './pages/SettingsPage';
 import { ConceptsPage } from './pages/ConceptsPage';
 import { ConceptEditorPage } from './pages/ConceptEditorPage';
 import { GenerationsPage } from './pages/GenerationsPage';
 import { GenerationDetailPage } from './pages/GenerationDetailPage';
-import { BotUsersPage } from './pages/BotUsersPage';
 import './index.css';
 
 const queryClient = new QueryClient({
@@ -38,12 +37,13 @@ function Protected() {
       <Routes>
         <Route path="/" element={<Navigate to="/usage" replace />} />
         <Route path="/usage" element={<UsagePage />} />
-        <Route path="/ai" element={<AiControlPage canEdit={me.data.role !== 'viewer'} />} />
+        <Route path="/ai" element={<LegacySettings mode="ai" />} />
         <Route path="/concepts" element={<ConceptsPage canEdit={me.data.role !== 'viewer'} />} />
         <Route path="/concepts/:id" element={<ConceptEditorPage canEdit={me.data.role !== 'viewer'} />} />
         <Route path="/generations" element={<GenerationsPage />} />
         <Route path="/generations/:id" element={<GenerationDetailPage canEdit={me.data.role !== 'viewer'} />} />
-        <Route path="/bot" element={<BotUsersPage canEdit={me.data.role !== 'viewer'} />} />
+        <Route path="/bot" element={<LegacySettings mode="bot" />} />
+        <Route path="/settings/:tab?" element={<SettingsPage canEdit={me.data.role !== 'viewer'} />} />
         <Route path="*" element={<Navigate to="/usage" replace />} />
       </Routes>
     </Layout>

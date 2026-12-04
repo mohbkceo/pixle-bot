@@ -22,13 +22,17 @@ export class AiRuntime {
     private readonly clock: Clock,
   ) {}
 
-  async build(providerId: string): Promise<AiProvider> {
+  async build(providerId: string, snapshot?: ModelSnapshot): Promise<AiProvider> {
     const cfg = await this.store.getProvider(providerId);
     if (!cfg) throw new AppError('PROVIDER_NOT_CONFIGURED', 'The configured AI provider no longer exists');
     if (!cfg.enabled) throw new AppError('PROVIDER_NOT_CONFIGURED', `AI provider "${cfg.name}" is disabled`);
+    const endpoint = snapshot?.endpoint ?? { baseUrl: cfg.baseUrl, organization: cfg.organization };
+    if (endpoint.baseUrl !== cfg.baseUrl || endpoint.organization !== cfg.organization || (snapshot && snapshot.providerType !== cfg.type)) {
+      throw new AppError('PROVIDER_NOT_CONFIGURED', 'The saved provider endpoint changed. Re-run with the current configuration.');
+    }
     const apiKey = await this.store.getProviderSecret(providerId);
     try {
-      return this.factory({ id: cfg.id, type: cfg.type, name: cfg.name, apiKey, baseUrl: cfg.baseUrl, organization: cfg.organization });
+      return this.factory({ id: cfg.id, type: snapshot?.providerType ?? cfg.type, name: cfg.name, apiKey, ...endpoint });
     } catch (e) {
       throw new AppError('PROVIDER_NOT_CONFIGURED', (e as Error).message);
     }
@@ -37,8 +41,12 @@ export class AiRuntime {
   async forTask(task: AiTask): Promise<ResolvedModel> {
     const settings = await this.store.getAiSettings();
     const role = settings.roles[task];
-    if (!role) throw new AppError('PROVIDER_NOT_CONFIGURED', `No ${task} model is configured in AI Control`);
-    const provider = await this.build(role.providerId);
+    if (!role) throw new AppError('PROVIDER_NOT_CONFIGURED', `No ${task} model is configured in Settings`);
+    const config = await this.store.getProvider(role.providerId);
+    if (!config) throw new AppError('PROVIDER_NOT_CONFIGURED', 'The configured AI provider no longer exists');
+    const snapshot: ModelSnapshot = { providerId: config.id, providerType: config.type, model: role.model,
+      endpoint: { baseUrl: config.baseUrl, organization: config.organization } };
+    const provider = await this.build(role.providerId, snapshot);
     if (!provider.capabilities()[TASK_CAPABILITY[task]]) {
       throw new AppError('CAPABILITY_UNSUPPORTED', `Provider "${provider.name}" does not support ${task}`);
     }
@@ -48,7 +56,7 @@ export class AiRuntime {
     return {
       provider,
       model: role.model,
-      snapshot: { providerId: role.providerId, providerType: provider.type, model: role.model },
+      snapshot,
       pricing: settings.pricing[role.model] ?? null,
     };
   }
@@ -56,7 +64,7 @@ export class AiRuntime {
   /** For queued jobs: use the model captured in the job snapshot, with current credentials. */
   async forSnapshot(snapshot: ModelSnapshot): Promise<ResolvedModel> {
     const settings = await this.store.getAiSettings();
-    const provider = await this.build(snapshot.providerId);
+    const provider = await this.build(snapshot.providerId, snapshot);
     return { provider, model: snapshot.model, snapshot, pricing: settings.pricing[snapshot.model] ?? null };
   }
 

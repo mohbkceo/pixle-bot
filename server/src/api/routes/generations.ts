@@ -103,7 +103,7 @@ export function generationsRouter(rt: Runtime): Router {
         session,
         user,
         inputs: inputs.map((i) => ({ ...i, file: i.file ? { ...i.file, storageKey: undefined, asset: undefined, telegramFileId: undefined } : null })),
-        batches: batches.map((b) => ({ id: b.id, kind: b.kind, createdAt: b.createdAt, createdBy: b.createdBy, jobCount: b.jobCount, referenceCount: b.referenceKeys.length, summarySentAt: b.summarySentAt })),
+        batches: batches.map((b) => ({ id: b.id, kind: b.kind, createdAt: b.createdAt, createdBy: b.createdBy, jobCount: b.jobCount, routing: b.plan?.routing, outputMode: b.requirements.outputMode, parentImageId: b.parentImageId, referenceCount: b.referenceKeys.length, summarySentAt: b.summarySentAt })),
         jobs: jobs.map((j) => ({ ...j, image: images.find((im) => im.jobId === j.id) ?? null })),
         images,
         usage: usageRecs,

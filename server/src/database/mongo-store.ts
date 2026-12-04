@@ -1,6 +1,10 @@
+import { randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import mongoose from 'mongoose';
 import {
+  AppError,
   DEFAULT_BOT_CONFIG,
+  DEFAULT_GENERATION,
   DEFAULT_ENGINE_SETTINGS,
   DEFAULT_LIMITS,
   DEFAULT_PRICING,
@@ -36,11 +40,13 @@ import {
   GeneratedImage,
   GenerationBatch,
   GenerationJob,
+  GenerationQuotaLock,
   ImageConcept,
   Session,
   SessionInput,
   TelegramUpdate,
   TelegramUser,
+  UserRegistration,
   UsageEvent,
 } from './models';
 
@@ -86,13 +92,51 @@ export class MongoStore implements Store {
     );
     return norm<TelegramUserRec>(doc);
   }
+  async findTelegramUser(telegramId: number) {
+    return norm<TelegramUserRec | null>(await TelegramUser.findOne({ telegramId }).lean());
+  }
+  async activatePendingTelegramUser(id: string) {
+    return norm<TelegramUserRec | null>(await TelegramUser.findOneAndUpdate({ _id: id, status: 'pending' }, { $set: { status: 'active', awaitingAuthorizationKey: false } }, NEW));
+  }
+  async setAwaitingAuthorizationKey(id: string, value: boolean) {
+    await TelegramUser.updateOne({ _id: id, status: 'pending' }, { $set: { awaitingAuthorizationKey: value } });
+  }
+  async redeemRegistration(hash: string, kind: 'token' | 'key', profile: TelegramProfile, now: Date) {
+    const session = await mongoose.startSession();
+    try {
+      return await session.withTransaction(async () => {
+        const existing = await TelegramUser.findOne({ telegramId: profile.telegramId }).session(session);
+        if (existing && existing.status !== 'pending') return null;
+        const registration = await UserRegistration.findOneAndUpdate(
+          { [kind === 'token' ? 'tokenHash' : 'keyHash']: hash, status: 'pending', expiresAt: { $gt: now } },
+          { $set: { status: 'redeemed', redeemedAt: now }, $unset: { tokenEnc: 1 } }, { ...NEW, session },
+        );
+        if (!registration) return null;
+        const updated = {
+          ...profile, status: 'active', adminDisplayName: registration.displayName,
+          limitOverride: registration.limitOverride, registeredAt: now, lastActivityAt: now, awaitingAuthorizationKey: false,
+        };
+        const user = existing
+          ? await TelegramUser.findOneAndUpdate({ _id: existing._id, status: 'pending' }, { $set: updated }, { ...NEW, session })
+          : (await TelegramUser.create([updated], { session }))[0]?.toObject();
+        if (!user) throw new AppError('CONFLICT', 'This account changed while registering');
+        await UserRegistration.updateOne({ _id: registration._id }, { $set: { telegramUserId: user._id } }, { session });
+        return norm<TelegramUserRec>(user);
+      });
+    } catch (error) {
+      if (isDup(error)) return null;
+      throw error;
+    } finally {
+      await session.endSession();
+    }
+  }
   async getTelegramUser(id: string) {
     return valid(id) ? norm<TelegramUserRec | null>(await TelegramUser.findById(id).lean()) : null;
   }
   async setTelegramUserStatus(id: string, status: TelegramUserStatus) {
-    return valid(id) ? norm<TelegramUserRec | null>(await TelegramUser.findByIdAndUpdate(id, { $set: { status } }, NEW)) : null;
+    return valid(id) ? norm<TelegramUserRec | null>(await TelegramUser.findByIdAndUpdate(id, { $set: { status, awaitingAuthorizationKey: false } }, NEW)) : null;
   }
-  async claimTelegramUpdate(updateId: number, type: string) {
+  async claimTelegramUpdate(updateId: number | string, type: string) {
     try {
       await TelegramUpdate.create({ updateId, type, status: 'PROCESSING' });
       return 'claimed' as const;
@@ -102,14 +146,14 @@ export class MongoStore implements Store {
       return reclaimed ? ('claimed' as const) : ('duplicate' as const);
     }
   }
-  async completeTelegramUpdate(updateId: number, ok: boolean, error: string | null) {
+  async completeTelegramUpdate(updateId: number | string, ok: boolean, error: string | null) {
     await TelegramUpdate.updateOne({ updateId }, { $set: { status: ok ? 'PROCESSED' : 'FAILED', error } });
   }
 
   // ------------------------------------------------------------ sessions
-  async createSession(d: { telegramUserId: string; chatId: number; now: Date }) {
+  async createSession(d: Parameters<Store['createSession']>[0]) {
     try {
-      const doc = await Session.create({ telegramUserId: d.telegramUserId, chatId: d.chatId, status: 'COLLECTING', startedAt: d.now });
+      const doc = await Session.create({ telegramUserId: d.telegramUserId, chatId: d.chatId, status: 'COLLECTING', startedAt: d.now, telegramNamespace: d.telegramNamespace, requestedService: d.requestedService, requestedConceptId: d.requestedConceptId, revisionOf: d.revisionOf, variation: d.variation, locale: d.locale });
       return norm<SessionRec>(doc.toObject());
     } catch (e) {
       if (isDup(e)) return null;
@@ -142,7 +186,7 @@ export class MongoStore implements Store {
   async finalizeSession(id: string, now: Date) {
     // Pipeline update: status change and snapshot freeze happen in one atomic write.
     const doc = await Session.findOneAndUpdate(
-      { _id: id, status: 'COLLECTING' },
+      { _id: id, status: 'COLLECTING', $or: [{ inputCount: { $gt: 0 } }, { variation: true }] },
       [{ $set: { status: 'FINALIZING', finalInputCount: '$inputCount', finalizedAt: now, updatedAt: now } }],
       NEW,
     );
@@ -273,6 +317,43 @@ export class MongoStore implements Store {
       if (!isDup(e)) throw e;
       return { batch: norm<BatchRec>(await GenerationBatch.findOne({ dedupeKey: rec.dedupeKey }).lean()), created: false };
     }
+  }
+  async countDesignRevisions(imageId: string) { return GenerationBatch.countDocuments({ parentImageId: imageId }); }
+  async getBatchByKey(key: string) {
+    return norm<BatchRec | null>(await GenerationBatch.findOne({ dedupeKey: key }).lean());
+  }
+  async markBatchInitialized(id: string, now: Date) {
+    await GenerationBatch.updateOne({ _id: id, jobsInitializedAt: null }, { $set: { jobsInitializedAt: now } });
+  }
+  async listUninitializedBatches(uid?: string) {
+    return norm<BatchRec[]>(await GenerationBatch.find({ plan: { $exists: true }, jobsInitializedAt: null, ...(uid ? { telegramUserId: uid } : {}) }).sort({ createdAt: 1 }).limit(200).lean());
+  }
+  async withUserQuota<T>(user: string, work: () => Promise<T>): Promise<T> {
+    const token = randomUUID();
+    for (let attempt = 0; attempt < 40; attempt++) {
+      const now = new Date();
+      try {
+        await GenerationQuotaLock.findOneAndUpdate({ user, expiresAt: { $lte: now } },
+          { $set: { token, expiresAt: new Date(+now + 120_000) } }, { upsert: true });
+      } catch (error) {
+        if (!isDup(error)) throw error;
+        await delay(100);
+        continue;
+      }
+      try {
+        return await work();
+      } finally {
+        await GenerationQuotaLock.deleteOne({ user, token });
+      }
+    }
+    throw new AppError('SERVICE_UNAVAILABLE', 'Generation quota is temporarily busy', { retryable: true });
+  }
+  async sumPendingEstimates(uid: string) {
+    const [result] = await GenerationJob.aggregate<{ total: number }>([
+      { $match: { telegramUserId: new mongoose.Types.ObjectId(uid), status: { $in: ['PENDING', 'PROCESSING', 'RETRYING'] } } },
+      { $group: { _id: null, total: { $sum: '$estimatedCostUsd' } } },
+    ]);
+    return result?.total ?? 0;
   }
   async getBatch(id: string) {
     return valid(id) ? norm<BatchRec | null>(await GenerationBatch.findById(id).lean()) : null;
@@ -417,22 +498,24 @@ export class MongoStore implements Store {
       { ...NEW, upsert: true },
     );
   }
-  private aiRec(doc: { roles: unknown; engine: unknown; pricing: Array<{ model?: string | null; pricing?: unknown }>; updatedAt?: Date }): AiSettingsRec {
+  private aiRec(doc: { roles: unknown; engine: unknown; routing?: AiSettingsRec['routing']; pricing: Array<{ model?: string | null; pricing?: unknown }>; updatedAt?: Date }): AiSettingsRec {
     return {
       roles: doc.roles as AiSettingsRec['roles'],
       engine: { ...DEFAULT_ENGINE_SETTINGS, ...(doc.engine as object) },
+      routing: doc.routing,
       pricing: Object.fromEntries(doc.pricing.filter((p) => p.model).map((p) => [p.model!, p.pricing as ModelPricing])),
       updatedAt: doc.updatedAt ?? new Date(),
     };
   }
   async getAiSettings() {
-    return this.aiRec(norm(await this.aiDoc()));
+    return this.aiRec(norm(await AiSettings.findOne({ key: 'global' }).lean() ?? await this.aiDoc()));
   }
   async saveAiSettings(patch: Partial<Omit<AiSettingsRec, 'updatedAt'>>) {
     await this.aiDoc();
     const set: Record<string, unknown> = {};
     if (patch.roles) set.roles = patch.roles;
     if (patch.engine) set.engine = patch.engine;
+    if (patch.routing) set.routing = patch.routing;
     if (patch.pricing) set.pricing = Object.entries(patch.pricing).map(([model, pricing]) => ({ model, pricing }));
     return this.aiRec(norm(await AiSettings.findOneAndUpdate({ key: 'global' }, { $set: set }, NEW)));
   }
@@ -444,19 +527,20 @@ export class MongoStore implements Store {
     return this.saveAiSettings({ pricing: next });
   }
   private async botDoc() {
-    return BotSettings.findOneAndUpdate({ key: 'global' }, { $setOnInsert: { config: DEFAULT_BOT_CONFIG, limits: DEFAULT_LIMITS } }, { ...NEW, upsert: true });
+    return BotSettings.findOneAndUpdate({ key: 'global' }, { $setOnInsert: { config: { ...DEFAULT_BOT_CONFIG, newUserPolicy: 'invitation_only' }, limits: DEFAULT_LIMITS, generation: DEFAULT_GENERATION } }, { ...NEW, upsert: true });
   }
   private botRec(d: Record<string, unknown>): BotSettingsRec {
     return {
+      generation: d.generation as BotSettingsRec['generation'],
       config: { ...DEFAULT_BOT_CONFIG, ...(d.config as object) },
-      limits: { ...DEFAULT_LIMITS, ...(d.limits as object) },
+      limits: { ...DEFAULT_LIMITS, dailyGenerationQuota: 50, ...(d.limits as object) },
       lastUpdateAt: (d.lastUpdateAt as Date | null) ?? null,
       recentDeliveryFailures: (d.recentDeliveryFailures as BotSettingsRec['recentDeliveryFailures']) ?? [],
       updatedAt: (d.updatedAt as Date) ?? new Date(),
     };
   }
   async getBotSettings() {
-    return this.botRec(norm(await this.botDoc()));
+    return this.botRec(norm(await BotSettings.findOne({ key: 'global' }).lean() ?? await this.botDoc()));
   }
   async saveBotSettings(patch: Partial<Omit<BotSettingsRec, 'updatedAt'>>) {
     await this.botDoc();

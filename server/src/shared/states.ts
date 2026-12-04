@@ -7,7 +7,7 @@ import type { JobStatus, SessionStatus } from './types';
  * (or uses a conditional update whose filter is derived from these tables).
  */
 export const SESSION_TRANSITIONS: Record<SessionStatus, readonly SessionStatus[]> = {
-  COLLECTING: ['FINALIZING', 'CANCELLED'],
+  COLLECTING: ['COLLECTING', 'FINALIZING', 'CANCELLED'],
   FINALIZING: ['ANALYZING', 'FAILED'],
   // ANALYZING -> ANALYZING is allowed for crash recovery (re-run of the analysis step).
   ANALYZING: ['ANALYZING', 'WAITING_FOR_CLARIFICATION', 'QUEUED', 'FAILED'],

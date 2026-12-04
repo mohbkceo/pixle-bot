@@ -1,335 +1,24 @@
-import { useEffect, useState } from 'react';
-import { useSearchParams } from 'react-router';
+import { useState, useEffect } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { z } from 'zod';
-import { CheckCircle2, KeyRound, Pencil, Plug, Plus, RefreshCw, Trash2, XCircle } from 'lucide-react';
+import { CheckCircle2, Pencil, Plus, XCircle } from 'lucide-react';
 import { engineSettingsSchema, type EngineSettings, type ModelPricing } from '@nb/shared';
-import { api, errorText, qs } from '../lib/api';
+import { api, errorText } from '../lib/api';
 import { dateTime, money, relative } from '../lib/format';
-import type { EngineResponse, ImageCaps, ModelsResponse, Provider } from '../lib/types';
-import { Badge, Button, Card, ConfirmDialog, Dialog, EmptyState, ErrorState, Field, IconButton, Input, Kv, Notice, PageHeader, Select, Spinner, Switch, Tabs, Textarea, useToast } from '../components/ui';
+import type { EngineResponse, ImageCaps, ModelsResponse } from '../lib/types';
+import { Badge, Button, Card, Dialog, ErrorState, Field, IconButton, Input, Kv, Notice, Spinner, Textarea, useToast } from '../components/ui';
 
-type Tab = 'providers' | 'models' | 'engine';
-
-export function AiControlPage({ canEdit }: { canEdit: boolean }) {
-  const [params, setParams] = useSearchParams();
-  const tab = (params.get('tab') as Tab) || 'providers';
-  return (
-    <>
-      <PageHeader title="AI Control" description="Providers, global model selection and the generation engine. Concepts never choose models." />
-      <Tabs<Tab>
-        value={tab}
-        onChange={(t) => setParams({ tab: t })}
-        tabs={[
-          { value: 'providers', label: 'Providers' },
-          { value: 'models', label: 'Models' },
-          { value: 'engine', label: 'Generation Engine' },
-        ]}
-      />
-      {tab === 'providers' && <ProvidersTab canEdit={canEdit} />}
-      {tab === 'models' && <ModelsTab canEdit={canEdit} />}
-      {tab === 'engine' && <EngineTab canEdit={canEdit} />}
-    </>
-  );
-}
-
-// =================================================================== providers
-
-const CAP_LABELS: Array<[keyof NonNullable<Provider['capabilities']>, string]> = [
-  ['analysis', 'Analysis'],
-  ['vision', 'Vision'],
-  ['pdfInput', 'PDF input'],
-  ['transcription', 'Transcription'],
-  ['image', 'Image generation'],
-];
-
-function ProvidersTab({ canEdit }: { canEdit: boolean }) {
-  const qc = useQueryClient();
-  const toast = useToast();
-  const q = useQuery({ queryKey: ['providers'], queryFn: () => api.get<{ providers: Provider[] }>('/ai/providers') });
-  const [editing, setEditing] = useState<Provider | 'new' | null>(null);
-  const [deleting, setDeleting] = useState<Provider | null>(null);
-  const invalidate = () => qc.invalidateQueries({ queryKey: ['providers'] });
-
-  const toggle = useMutation({
-    mutationFn: (p: Provider) => api.patch(`/ai/providers/${p.id}`, { enabled: !p.enabled }),
-    onSuccess: invalidate,
-    onError: (e) => toast('bad', errorText(e)),
-  });
-  const test = useMutation({
-    mutationFn: (p: Provider) => api.post<{ ok: boolean; message: string; latencyMs: number }>(`/ai/providers/${p.id}/test`),
-    onSuccess: (r) => {
-      toast(r.ok ? 'good' : 'bad', r.message);
-      invalidate();
-    },
-    onError: (e) => toast('bad', errorText(e)),
-  });
-  const del = useMutation({
-    mutationFn: (p: Provider) => api.del(`/ai/providers/${p.id}`),
-    onSuccess: () => {
-      setDeleting(null);
-      toast('good', 'Provider removed');
-      invalidate();
-    },
-    onError: (e) => toast('bad', errorText(e)),
-  });
-
+export function ModelPricingSettings({ canEdit }: { canEdit: boolean }) {
+  const q = useQuery({ queryKey: ['models'], queryFn: () => api.get<ModelsResponse>('/ai/models') });
+  const [pricingFor, setPricingFor] = useState<string | null>(null);
   if (q.isPending) return <Spinner />;
   if (q.isError) return <ErrorState error={q.error} retry={() => q.refetch()} />;
-  const { providers } = q.data;
-
-  return (
-    <div className="space-y-4">
-      <div className="flex justify-end">
-        {canEdit && (
-          <Button variant="primary" icon={<Plus className="size-4" />} onClick={() => setEditing('new')}>
-            Add provider
-          </Button>
-        )}
-      </div>
-      {providers.length === 0 ? (
-        <Card>
-          <EmptyState icon={<Plug className="size-5" />} title="No AI providers yet" action={canEdit && <Button onClick={() => setEditing('new')}>Add provider</Button>}>
-            Add an OpenAI provider with an API key, then select its models in the Models tab.
-          </EmptyState>
-        </Card>
-      ) : (
-        <div className="grid gap-4 lg:grid-cols-2">
-          {providers.map((p) => (
-            <Card
-              key={p.id}
-              title={
-                <span className="flex items-center gap-2">
-                  {p.name}
-                  <Badge tone="neutral">{p.type}</Badge>
-                </span>
-              }
-              actions={<Switch checked={p.enabled} onChange={() => toggle.mutate(p)} disabled={!canEdit || toggle.isPending} label={`${p.enabled ? 'Disable' : 'Enable'} ${p.name}`} />}
-            >
-              <Kv
-                items={[
-                  ['Credentials', p.hasApiKey ? <span className="inline-flex items-center gap-1"><KeyRound className="size-3.5 text-ink-3" />••••{p.apiKeyLast4}</span> : <span className="text-ink-3">Missing</span>],
-                  ['Endpoint', p.baseUrl ?? <span className="text-ink-3">Default</span>],
-                  ['Throttle', p.rateLimitPerMinute ? `${p.rateLimitPerMinute} image requests / min` : <span className="text-ink-3">None</span>],
-                  ['Used for', p.activeFor.length ? p.activeFor.join(', ') : <span className="text-ink-3">Not selected in Models</span>],
-                  [
-                    'Health',
-                    p.lastTest ? (
-                      <span className={`inline-flex items-start gap-1 ${p.lastTest.ok ? 'text-good-ink' : 'text-bad-ink'}`}>
-                        {p.lastTest.ok ? <CheckCircle2 className="mt-0.5 size-3.5 shrink-0" /> : <XCircle className="mt-0.5 size-3.5 shrink-0" />}
-                        <span>
-                          {p.lastTest.ok ? 'Reachable' : 'Failed'} · {p.lastTest.latencyMs} ms · {relative(p.lastTest.at)}
-                          {!p.lastTest.ok && <span className="block text-[12.5px]">{p.lastTest.message}</span>}
-                        </span>
-                      </span>
-                    ) : (
-                      <span className="text-ink-3">Not tested</span>
-                    ),
-                  ],
-                ]}
-              />
-              <div className="mt-3 flex flex-wrap gap-1.5">
-                {CAP_LABELS.map(([k, label]) => (
-                  <Badge key={k} tone={p.capabilities?.[k] ? 'neutral' : 'bad'}>
-                    {p.capabilities?.[k] ? '✓' : '✕'} {label}
-                  </Badge>
-                ))}
-              </div>
-              <div className="mt-4 flex flex-wrap gap-2 border-t border-line pt-3">
-                <Button size="sm" icon={<RefreshCw className="size-3.5" />} loading={test.isPending && test.variables?.id === p.id} onClick={() => test.mutate(p)}>
-                  Test connection
-                </Button>
-                {canEdit && (
-                  <>
-                    <Button size="sm" variant="ghost" icon={<Pencil className="size-3.5" />} onClick={() => setEditing(p)}>
-                      Edit
-                    </Button>
-                    <Button size="sm" variant="ghost" icon={<Trash2 className="size-3.5" />} onClick={() => setDeleting(p)} disabled={p.activeFor.length > 0} title={p.activeFor.length ? 'Selected in Models' : undefined}>
-                      Remove
-                    </Button>
-                  </>
-                )}
-              </div>
-            </Card>
-          ))}
-        </div>
-      )}
-      {editing && <ProviderDialog provider={editing === 'new' ? null : editing} onClose={() => setEditing(null)} />}
-      <ConfirmDialog open={!!deleting} onClose={() => setDeleting(null)} onConfirm={() => deleting && del.mutate(deleting)} loading={del.isPending} danger title="Remove provider?" confirmLabel="Remove">
-        The provider “{deleting?.name}” and its stored credentials will be deleted. Historical usage records are kept.
-      </ConfirmDialog>
-    </div>
-  );
-}
-
-const providerForm = z.object({
-  name: z.string().trim().min(1, 'Required').max(60),
-  type: z.enum(['openai']),
-  apiKey: z.string().trim().max(500).optional(),
-  baseUrl: z.string().trim().url('Must be a URL').or(z.literal('')).optional(),
-  organization: z.string().trim().max(100).optional(),
-  rateLimitPerMinute: z.string().regex(/^\d*$/, 'Whole number').optional(),
-});
-type ProviderForm = z.infer<typeof providerForm>;
-
-function ProviderDialog({ provider, onClose }: { provider: Provider | null; onClose: () => void }) {
-  const qc = useQueryClient();
-  const toast = useToast();
-  const { register, handleSubmit, watch, formState } = useForm<ProviderForm>({
-    resolver: zodResolver(providerForm),
-    defaultValues: { name: provider?.name ?? 'OpenAI', type: 'openai', baseUrl: provider?.baseUrl ?? '', organization: provider?.organization ?? '', rateLimitPerMinute: provider?.rateLimitPerMinute ? String(provider.rateLimitPerMinute) : '' },
-  });
-  const type = watch('type');
-  const save = useMutation({
-    mutationFn: (v: ProviderForm) => {
-      const rate = v.rateLimitPerMinute ? Number(v.rateLimitPerMinute) : null;
-      if (provider) {
-        return api.patch(`/ai/providers/${provider.id}`, { name: v.name, baseUrl: v.baseUrl || null, organization: v.organization || null, rateLimitPerMinute: rate, ...(v.apiKey ? { apiKey: v.apiKey } : {}) });
-      }
-      return api.post('/ai/providers', { name: v.name, type: v.type, ...(v.apiKey ? { apiKey: v.apiKey } : {}), ...(v.baseUrl ? { baseUrl: v.baseUrl } : {}), ...(v.organization ? { organization: v.organization } : {}), rateLimitPerMinute: rate, enabled: true });
-    },
-    onSuccess: () => {
-      toast('good', provider ? 'Provider updated' : 'Provider added');
-      qc.invalidateQueries({ queryKey: ['providers'] });
-      qc.invalidateQueries({ queryKey: ['models'] });
-      onClose();
-    },
-  });
-  return (
-    <Dialog
-      open
-      onClose={onClose}
-      title={provider ? `Edit ${provider.name}` : 'Add provider'}
-      footer={
-        <>
-          <Button onClick={onClose}>Cancel</Button>
-          <Button variant="primary" loading={save.isPending} onClick={handleSubmit((v) => save.mutate(v))}>
-            Save
-          </Button>
-        </>
-      }
-    >
-      <form className="space-y-4" onSubmit={handleSubmit((v) => save.mutate(v))}>
-        {save.isError && <Notice tone="bad">{errorText(save.error)}</Notice>}
-        {!provider && (
-          <Field label="Type">
-            <Select {...register('type')}>
-              <option value="openai">OpenAI</option>
-            </Select>
-          </Field>
-        )}
-        <Field label="Name" error={formState.errors.name?.message}>
-          <Input {...register('name')} />
-        </Field>
-        {type === 'openai' && (
-          <>
-            <Field label="API key" hint={provider?.hasApiKey ? `Stored encrypted (••••${provider.apiKeyLast4}). Leave empty to keep it.` : 'Stored encrypted. It is never shown again.'}>
-              <Input type="password" autoComplete="off" placeholder={provider?.hasApiKey ? '••••••••' : 'sk-…'} {...register('apiKey')} />
-            </Field>
-            <Field label="Base URL" hint="Optional. Defaults to https://api.openai.com/v1" error={formState.errors.baseUrl?.message}>
-              <Input placeholder="https://api.openai.com/v1" {...register('baseUrl')} />
-            </Field>
-            <Field label="Organization ID" hint="Optional">
-              <Input {...register('organization')} />
-            </Field>
-          </>
-        )}
-        <Field label="Throttle (image requests per minute)" hint="Optional. The worker delays image jobs above this rate." error={formState.errors.rateLimitPerMinute?.message}>
-          <Input inputMode="numeric" placeholder="No limit" {...register('rateLimitPerMinute')} />
-        </Field>
-      </form>
-    </Dialog>
-  );
-}
-
-// =================================================================== models
-
-const TASKS: Array<{ key: 'analysis' | 'transcription' | 'image'; label: string; hint: string }> = [
-  { key: 'analysis', label: 'Input analysis', hint: 'Multimodal model that reads all texts, transcripts, images and documents of a session.' },
-  { key: 'transcription', label: 'Voice transcription', hint: 'Speech-to-text for voice messages and audio files.' },
-  { key: 'image', label: 'Image generation', hint: 'Generates one image per active concept.' },
-];
-
-function ModelsTab({ canEdit }: { canEdit: boolean }) {
-  const qc = useQueryClient();
-  const toast = useToast();
-  const q = useQuery({ queryKey: ['models'], queryFn: () => api.get<ModelsResponse>('/ai/models') });
-  const [roles, setRoles] = useState<ModelsResponse['roles'] | null>(null);
-  const [pricingFor, setPricingFor] = useState<string | null>(null);
-  useEffect(() => {
-    if (q.data) setRoles(q.data.roles);
-  }, [q.data]);
-
-  const imageRole = roles?.image;
-  const caps = useQuery({
-    queryKey: ['caps', imageRole?.providerId, imageRole?.model],
-    queryFn: () => api.get<{ capabilities: ImageCaps | null }>(`/ai/models/capabilities${qs({ providerId: imageRole!.providerId, model: imageRole!.model })}`),
-    enabled: !!imageRole?.providerId && !!imageRole?.model,
-  });
-
-  const save = useMutation({
-    mutationFn: () => api.put('/ai/models/roles', roles!),
-    onSuccess: () => {
-      toast('good', 'Model selection saved. New batches use it; queued jobs keep their snapshot.');
-      qc.invalidateQueries({ queryKey: ['models'] });
-      qc.invalidateQueries({ queryKey: ['providers'] });
-    },
-    onError: (e) => toast('bad', errorText(e)),
-  });
-
-  if (q.isPending || !roles) return <Spinner />;
-  if (q.isError) return <ErrorState error={q.error} retry={() => q.refetch()} />;
   const data = q.data;
-  const dirty = JSON.stringify(roles) !== JSON.stringify(data.roles);
-  const usedModels = [...new Set(Object.values(roles).filter(Boolean).map((r) => r!.model))];
-
-  return (
-    <div className="grid gap-5 xl:grid-cols-[1fr_380px]">
-      <div className="space-y-5">
-        <Card title="Model roles" description="Each task can use a different provider and model." actions={canEdit && <Button variant="primary" size="sm" disabled={!dirty} loading={save.isPending} onClick={() => save.mutate()}>Save</Button>}>
-          {data.providers.length === 0 && <Notice tone="warn">Add a provider first (Providers tab).</Notice>}
-          <div className="divide-y divide-line">
-            {TASKS.map((t) => {
-              const role = roles[t.key];
-              const eligible = data.providers.filter((p) => p.enabled && p.capabilities?.[t.key === 'image' ? 'image' : t.key]);
-              const provider = data.providers.find((p) => p.id === role?.providerId);
-              const suggestions = provider ? (data.suggestions[provider.type]?.[t.key] ?? []) : [];
-              return (
-                <div key={t.key} className="grid gap-3 py-4 first:pt-0 last:pb-0 md:grid-cols-[200px_1fr_1fr]">
-                  <div>
-                    <p className="font-medium">{t.label}</p>
-                    <p className="mt-0.5 text-[12.5px] text-ink-3">{t.hint}</p>
-                  </div>
-                  <Field label="Provider">
-                    <Select
-                      disabled={!canEdit}
-                      value={role?.providerId ?? ''}
-                      onChange={(e) => {
-                        const p = data.providers.find((x) => x.id === e.target.value);
-                        setRoles({ ...roles, [t.key]: e.target.value ? { providerId: e.target.value, model: data.suggestions[p?.type ?? '']?.[t.key]?.[0] ?? '' } : null });
-                      }}
-                    >
-                      <option value="">Not configured</option>
-                      {eligible.map((p) => (
-                        <option key={p.id} value={p.id}>
-                          {p.name}
-                        </option>
-                      ))}
-                    </Select>
-                  </Field>
-                  <Field label="Model">
-                    <Input disabled={!canEdit || !role} list={`models-${t.key}`} value={role?.model ?? ''} onChange={(e) => role && setRoles({ ...roles, [t.key]: { ...role, model: e.target.value } })} />
-                    <datalist id={`models-${t.key}`}>{suggestions.map((s) => <option key={s} value={s} />)}</datalist>
-                  </Field>
-                </div>
-              );
-            })}
-          </div>
-        </Card>
-
-        <Card title="Pricing used for cost estimates" description="Providers report token usage, not charges. These rates turn usage into estimates; each usage event stores the rates it used." padded={false} actions={canEdit && <Button size="sm" icon={<Plus className="size-3.5" />} onClick={() => setPricingFor('')}>Add model</Button>}>
+  const usedModels = [...new Set(Object.values(data.roles).flatMap((role) => role ? [role.model] : []))];
+  return <>
+<Card title="Pricing used for cost estimates" description="Providers report token usage, not charges. These rates turn usage into estimates; each usage event stores the rates it used." padded={false} actions={canEdit && <Button size="sm" icon={<Plus className="size-3.5" />} onClick={() => setPricingFor('')}>Add model</Button>}>
           <div className="overflow-x-auto">
             <table className="w-full text-[13px]">
               <thead className="text-left text-ink-3">
@@ -358,22 +47,8 @@ function ModelsTab({ canEdit }: { canEdit: boolean }) {
             </table>
           </div>
         </Card>
-      </div>
-
-      <Card title="Image model capabilities" description={imageRole?.model ? `${imageRole.model}` : 'Select an image model'}>
-        {!imageRole?.model ? (
-          <p className="text-ink-3">No image model selected.</p>
-        ) : caps.isPending ? (
-          <Spinner />
-        ) : !caps.data?.capabilities ? (
-          <Notice tone="bad">“{imageRole.model}” is not a supported image model for this provider. Saving will be rejected.</Notice>
-        ) : (
-          <CapsView caps={caps.data.capabilities} />
-        )}
-      </Card>
-      {pricingFor !== null && <PricingDialog model={pricingFor} pricing={pricingFor ? data.pricing[pricingFor] : undefined} onClose={() => setPricingFor(null)} />}
-    </div>
-  );
+    {pricingFor !== null && <PricingDialog model={pricingFor} pricing={data.pricing[pricingFor]} onClose={() => setPricingFor(null)} />}
+  </>;
 }
 
 function describePricing(p: ModelPricing): string {
@@ -483,7 +158,7 @@ function PricingDialog({ model, pricing, onClose }: { model: string; pricing?: M
 
 // =================================================================== engine
 
-function EngineTab({ canEdit }: { canEdit: boolean }) {
+export function EngineTab({ canEdit }: { canEdit: boolean }) {
   const qc = useQueryClient();
   const toast = useToast();
   const q = useQuery({ queryKey: ['engine'], queryFn: () => api.get<EngineResponse>('/ai/engine'), refetchInterval: 10_000 });

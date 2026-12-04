@@ -30,9 +30,9 @@ const schema = z
     TELEGRAM_WEBHOOK_SECRET: z.string().optional().transform((v) => v || undefined),
     TELEGRAM_API_BASE: z.string().url().default('https://api.telegram.org'),
     // Cloudinary media storage (server-side only; the API secret never reaches the browser).
-    CLOUDINARY_CLOUD_NAME: z.string({ required_error: 'Required (Cloudinary dashboard > Product environment)' }).trim().min(1, 'Required (Cloudinary dashboard > Product environment)'),
-    CLOUDINARY_API_KEY: z.string({ required_error: 'Required (Cloudinary dashboard > API Keys)' }).trim().min(1, 'Required (Cloudinary dashboard > API Keys)'),
-    CLOUDINARY_API_SECRET: z.string({ required_error: 'Required (Cloudinary dashboard > API Keys)' }).trim().min(1, 'Required (Cloudinary dashboard > API Keys)'),
+    CLOUDINARY_CLOUD_NAME: z.string().trim().optional().transform((value) => value || undefined),
+    CLOUDINARY_API_KEY: z.string().trim().optional().transform((value) => value || undefined),
+    CLOUDINARY_API_SECRET: z.string().trim().optional().transform((value) => value || undefined),
     // Largest image Cloudinary accepts on this plan (Free: 10 MB). Larger generated images are re-encoded to fit before upload.
     CLOUDINARY_MAX_IMAGE_BYTES: z.coerce.number().int().min(1024 * 1024).default(10 * 1024 * 1024),
     TRUST_PROXY: bool(false),
